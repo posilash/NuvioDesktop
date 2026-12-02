@@ -555,6 +555,15 @@ class Mpv private constructor(private val handle: MemorySegment, private val are
      * the mpv error code and the layout mpv left the image in (out_layout is
      * an in/out field; mpv writes back its choice when 0 was passed).
      */
+    /**
+     * Without advanced control nothing here drives mpv's timing: the VO
+     * thread free-runs and the host samples the current frame. render() would
+     * otherwise wait for that frame's display time, a whole frame interval
+     * per call. Paced mode keeps mpv's blocking, which is its display sync.
+     */
+    private fun blockForTargetTime(arena: Arena): MemorySegment =
+        arena.allocateFrom(JAVA_INT, if (pacedMode) 1 else 0)
+
     fun renderVulkan(frame: VulkanFrame): Pair<Int, Int> {
         if (renderCtx.equals(MemorySegment.NULL)) return -1 to 0
         Arena.ofConfined().use { a ->
@@ -575,12 +584,14 @@ class Mpv private constructor(private val handle: MemorySegment, private val are
             fbo.set(JAVA_FLOAT, 72, frame.minLuma)
             fbo.set(JAVA_FLOAT, 76, frame.maxLuma)
 
-            val params = a.allocate(RENDER_PARAM, 2)
+            val params = a.allocate(RENDER_PARAM, 3)
             params.set(JAVA_INT, 0, MPV_RENDER_PARAM_VULKAN_FBO)
             params.set(ADDRESS, 8, fbo)
             val off = RENDER_PARAM.byteSize()
-            params.set(JAVA_INT, off, MPV_RENDER_PARAM_INVALID)
-            params.set(ADDRESS, off + 8, MemorySegment.NULL)
+            params.set(JAVA_INT, off, MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME)
+            params.set(ADDRESS, off + 8, blockForTargetTime(a))
+            params.set(JAVA_INT, 2 * off, MPV_RENDER_PARAM_INVALID)
+            params.set(ADDRESS, 2 * off + 8, MemorySegment.NULL)
 
             val r = mpvRenderContextRender.invokeExact(renderCtx, params) as Int
             return r to fbo.get(JAVA_INT, 28)
@@ -658,7 +669,7 @@ class Mpv private constructor(private val handle: MemorySegment, private val are
             target.set(JAVA_INT, 12, 0) // internal_format: 0 = let mpv choose
             val flip = frame.allocateFrom(JAVA_INT, 0)
 
-            val params = frame.allocate(RENDER_PARAM, 3)
+            val params = frame.allocate(RENDER_PARAM, 4)
             fun put(i: Int, type: Int, data: MemorySegment) {
                 val off = i.toLong() * RENDER_PARAM.byteSize()
                 params.set(JAVA_INT, off, type)
@@ -666,7 +677,8 @@ class Mpv private constructor(private val handle: MemorySegment, private val are
             }
             put(0, MPV_RENDER_PARAM_OPENGL_FBO, target)
             put(1, MPV_RENDER_PARAM_FLIP_Y, flip)
-            put(2, MPV_RENDER_PARAM_INVALID, MemorySegment.NULL)
+            put(2, MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, blockForTargetTime(frame))
+            put(3, MPV_RENDER_PARAM_INVALID, MemorySegment.NULL)
 
             return mpvRenderContextRender.invokeExact(renderCtx, params) as Int
         }
