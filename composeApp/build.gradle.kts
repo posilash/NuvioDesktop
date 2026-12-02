@@ -22,6 +22,10 @@ import org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeSimulatorTes
 import org.jetbrains.kotlin.gradle.tasks.KotlinCompilationTask
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.URI
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
 import java.util.Properties
 import javax.inject.Inject
 
@@ -698,10 +702,17 @@ val linuxPlayerBridgeOutput = layout.buildDirectory.file("native/linux/libplayer
 val linuxPlayerBridgeJavaHome = providers.systemProperty("java.home").get()
 val linuxPlayerBridgeSourceFile = linuxPlayerBridgeSource.asFile
 val linuxPlayerBridgeOutputFile = linuxPlayerBridgeOutput.get().asFile
+// Keep the distributed bridge compatible with x86-64 CPUs without AVX.
+val linuxPlayerBridgeCpuFlags = if (isLinuxHost && normalizedLinuxArch(System.getProperty("os.arch")) == "x86_64") {
+    "-march=x86-64 -mtune=generic"
+} else {
+    ""
+}
 val buildLinuxPlayerBridge = tasks.register<Exec>("buildLinuxPlayerBridge") {
     notCompatibleWithConfigurationCache("Builds a host-local player bridge against system libmpv.")
     enabled = isLinuxHost
     inputs.file(linuxPlayerBridgeSourceFile)
+    inputs.property("cpuFlags", linuxPlayerBridgeCpuFlags)
     outputs.file(linuxPlayerBridgeOutputFile)
     val src = linuxPlayerBridgeSourceFile.absolutePath
     val out = linuxPlayerBridgeOutputFile.absolutePath
@@ -713,6 +724,7 @@ val buildLinuxPlayerBridge = tasks.register<Exec>("buildLinuxPlayerBridge") {
         "c++ -std=c++17 -shared -fPIC -O2 " +
             "-I'$jni' -I'$jni/linux' " +
             "$(pkg-config --cflags mpv webkit2gtk-4.1 gtk+-3.0 x11 xcomposite xext) " +
+            "$linuxPlayerBridgeCpuFlags " +
             "'$src' -o '$out' " +
             "$(pkg-config --libs mpv webkit2gtk-4.1 gtk+-3.0 x11 xcomposite xext) -lpthread",
     )
@@ -1021,6 +1033,91 @@ tasks.withType<KotlinCompilationTask<*>>().configureEach {
     dependsOn(generateRuntimeConfigs)
 }
 
+abstract class DownloadAudioSyncRuntimeTask : DefaultTask() {
+    @get:Input
+    abstract val version: Property<String>
+
+    @get:Input
+    abstract val sha256: Property<String>
+
+    @get:Input
+    abstract val fileName: Property<String>
+
+    @get:OutputFile
+    abstract val outputFile: RegularFileProperty
+
+    init {
+        fileName.convention(version.map { "sherpa-onnx-$it.aar" })
+    }
+
+    @TaskAction
+    fun download() {
+        val aar = outputFile.get().asFile
+        aar.parentFile.mkdirs()
+        val partial = File(aar.path + ".part")
+        val url = URI("https://github.com/k2-fsa/sherpa-onnx/releases/download/v${version.get()}/${fileName.get()}")
+        try {
+            url.toURL().openConnection().apply {
+                connectTimeout = 30_000
+                readTimeout = 60_000
+            }.getInputStream().use { input -> partial.outputStream().use { input.copyTo(it) } }
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(partial.readBytes()).joinToString("") { "%02x".format(it) }
+            check(digest == sha256.get()) { "Checksum mismatch for $url" }
+            Files.move(partial.toPath(), aar.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            partial.delete()
+        }
+    }
+}
+
+// Same pinned speech runtime as NuvioTV. Download only during a build, never at
+// configuration time, and verify the upstream release before adding it to the classpath.
+val sherpaOnnxVersion = "1.13.8"
+val sherpaOnnxSha256 = "633c24321e06b1fe79feafa03ea16cbc0f8a286641e2da3559bac91bdb13bd96"
+val sherpaOnnxAar = layout.buildDirectory.file("audio-sync/sherpa-onnx-$sherpaOnnxVersion.aar")
+val downloadAudioSyncRuntime = tasks.register<DownloadAudioSyncRuntimeTask>("downloadAudioSyncRuntime") {
+    version.set(sherpaOnnxVersion)
+    sha256.set(sherpaOnnxSha256)
+    outputFile.set(sherpaOnnxAar)
+}
+
+val sherpaOnnxDesktopJars = buildMap {
+    put("sherpa-onnx-jvm-$sherpaOnnxVersion.jar", "77b7b047fade4eadada96b568eb92615049aaf1dc317c7244e46c1ea38b9a63b")
+    when {
+        isLinuxHost -> put(
+            "sherpa-onnx-native-lib-linux-x64-$sherpaOnnxVersion.jar",
+            "30c93b59381113f9c20aedbbf9fc1ad399158f6bc03dddc0f8934a6e28e069ba",
+        )
+        isWindowsHost -> put(
+            "sherpa-onnx-native-lib-win-x64-$sherpaOnnxVersion.jar",
+            "33fbdbd5410e9ba9bdda94aa164ec8f7825bb49246420d8ce9bdd88219d97039",
+        )
+        isMacHost -> {
+            put(
+                "sherpa-onnx-native-lib-osx-aarch64-$sherpaOnnxVersion.jar",
+                "42e272180c8836127f024f3335d7afcdfb30fe0164b78330d5d449034e34ce34",
+            )
+            put(
+                "sherpa-onnx-native-lib-osx-x64-$sherpaOnnxVersion.jar",
+                "9190c28951d85efdbd376bae6b6dff12993311ad605945289e8459bf9c886a96",
+            )
+        }
+    }
+}
+val downloadDesktopAudioSyncRuntime = sherpaOnnxDesktopJars.map { (jarName, jarSha256) ->
+    tasks.register<DownloadAudioSyncRuntimeTask>("downloadDesktopAudioSyncRuntime-${jarName.removeSuffix(".jar")}") {
+        version.set(sherpaOnnxVersion)
+        sha256.set(jarSha256)
+        fileName.set(jarName)
+        outputFile.set(layout.buildDirectory.file("audio-sync/desktop/$jarName"))
+    }
+}
+
+tasks.withType<org.gradle.api.tasks.testing.Test>().matching { it.name == "desktopTest" }.configureEach {
+    jvmArgs("--add-opens=java.desktop/java.awt.event=ALL-UNNAMED")
+}
+
 kotlin {
     android {
         namespace = "com.nuvio.app"
@@ -1128,6 +1225,7 @@ kotlin {
             }
 
             dependencies {
+                implementation(files(sherpaOnnxAar).builtBy(downloadAudioSyncRuntime))
                 implementation(libs.compose.uiToolingPreview)
                 implementation(libs.androidx.appcompat)
                 implementation(libs.androidx.activity.compose)
@@ -1136,6 +1234,8 @@ kotlin {
                 implementation(libs.coil.gif)
                 implementation("androidx.recyclerview:recyclerview:1.4.0")
                 implementation("com.squareup.okhttp3:okhttp:4.12.0")
+                // Bounded-time matching for the user-written rules of Usenet sorting profiles.
+                implementation("com.google.re2j:re2j:1.8")
                 implementation("com.google.code.gson:gson:2.11.0")
                 // libass - atlas-based subtitle rendering (from NuvioMedia/nuvio-libass)
                 implementation(files("libs/nuvio-libass-release.aar"))
@@ -1187,7 +1287,11 @@ kotlin {
                 implementation(libs.ksoup)
                 implementation(libs.sentry.jvm)
                 implementation(libs.jna)
-                implementation(files("libs/nuvio-engine-jvm-0.1.6.jar"))
+                implementation(files("libs/nuvio-engine-jvm-0.1.7.jar"))
+                implementation(
+                    files(downloadDesktopAudioSyncRuntime.map { task -> task.flatMap { it.outputFile } })
+                        .builtBy(downloadDesktopAudioSyncRuntime),
+                )
             }
         }
         val androidHostTest by getting {
@@ -1197,6 +1301,7 @@ kotlin {
                 implementation("androidx.compose.ui:ui-test-manifest:${libs.versions.composeMultiplatform.get()}")
                 implementation("androidx.work:work-testing:${libs.versions.androidx.work.get()}")
                 implementation("com.squareup.okhttp3:mockwebserver:5.3.2")
+                implementation("io.mockk:mockk:1.13.12")
             }
             if (androidDistribution == "full") {
                 kotlin.srcDir(project.file("src/androidFullHostTest/kotlin"))
@@ -1272,10 +1377,26 @@ compose.desktop {
             // bridge owns the process's GTK via initGtkEarly (skoruppa's fix).
             "-Djdk.gtk.version=0",
             "--add-opens=java.desktop/java.awt=ALL-UNNAMED",
+            "--add-opens=java.desktop/java.awt.event=ALL-UNNAMED",
             "--add-opens=java.desktop/sun.lwawt=ALL-UNNAMED",
             "--add-opens=java.desktop/sun.lwawt.macosx=ALL-UNNAMED",
             "--add-opens=java.desktop/sun.awt.windows=ALL-UNNAMED",
             "--add-opens=java.desktop/sun.awt.X11=ALL-UNNAMED",
+            // The player bridge, JNA and Skiko load native libraries with System.load. JDK 25
+            // warns about it at startup and later JDKs will block it unless this is set.
+            "--enable-native-access=ALL-UNNAMED",
+            // Without these the JVM sizes the heap from the machine's RAM (about
+            // 1 GB initial and a quarter of RAM as maximum) and G1 keeps hundreds
+            // of MB committed for a live set of roughly 100 MB.
+            "-Xms256m",
+            "-Xmx2g",
+            "-XX:MinHeapFreeRatio=15",
+            "-XX:MaxHeapFreeRatio=50",
+            // Lets an idle app hand unused heap back to the system.
+            "-XX:G1PeriodicGCInterval=15000",
+            // Skiko's FrameWatcher calls System.gc() every 30 s while frames are
+            // being rendered; as a full collection that is a 40-50 ms pause.
+            "-XX:+ExplicitGCInvokesConcurrent",
             smokePlayerUrl?.takeIf { it.isNotBlank() }?.let { "-Dnuvio.desktop.smokePlayerUrl=$it" },
             // Opt into AWT's Wayland toolkit. Only present on JDKs built with
             // Project Wakefield (e.g. jdk-openjdk-wakefield on Arch); on a
@@ -1300,6 +1421,7 @@ compose.desktop {
                 "java.net.http",
                 "jdk.accessibility",
                 "jdk.httpserver",
+                "jdk.management",
                 "jdk.unsupported",
             )
             macOS {
@@ -1349,6 +1471,7 @@ compose.desktop {
             linux {
                 iconFile.set(project.file("src/desktopMain/resources/icons/nuvio-app-icon-transparent.png"))
                 debMaintainer = "contact@nuvio.tv"
+                appRelease = "1"
                 shortcut = true
                 menuGroup = "Nuvio"
                 appCategory = "AudioVideo"
@@ -1365,6 +1488,20 @@ tasks.withType<AbstractJPackageTask>()
     .matching { it.name.endsWith("Msi") || it.name.endsWith("Exe") }
     .configureEach {
         freeArgs.add("--win-shortcut-prompt")
+    }
+
+val prepareLinuxJpackageResources = tasks.register<Sync>("prepareLinuxJpackageResources") {
+    from("src/desktopMain/resources/icons/nuvio-app-icon-transparent.png")
+    rename { "Nuvio.png" }
+    into(layout.buildDirectory.dir("generated/linux-jpackage-resources"))
+}
+
+tasks.withType<AbstractJPackageTask>()
+    .matching { it.name.endsWith("Deb") || it.name.endsWith("Rpm") }
+    .configureEach {
+        dependsOn(prepareLinuxJpackageResources)
+        freeArgs.add("--resource-dir")
+        freeArgs.add(prepareLinuxJpackageResources.map { it.destinationDir.absolutePath })
     }
 
 fun renameMacosDmgOutput(release: Boolean) {
@@ -1727,5 +1864,13 @@ if (!skikoOverride.isNullOrBlank()) {
                 because("nuvio.desktop.skikoVersion override")
             }
         }
+    }
+}
+
+composeCompiler {
+    stabilityConfigurationFiles.add(project.layout.projectDirectory.file("compose_stability_config.conf"))
+    if (providers.gradleProperty("composeCompilerReports").orNull == "true") {
+        metricsDestination = layout.buildDirectory.dir("compose_metrics")
+        reportsDestination = layout.buildDirectory.dir("compose_reports")
     }
 }

@@ -564,7 +564,9 @@ class WaylandVideoHost(
     }
 
     override fun seekBy(offsetMs: Long) {
-        mpv.command("seek", (offsetMs / 1000.0).toString(), "relative")
+        // Exact, as stock: mpv keeps relative seeks on keyframes by default,
+        // which can overshoot by a whole GOP (often ~10 s).
+        mpv.command("seek", (offsetMs / 1000.0).toString(), "relative+exact")
     }
 
     override fun setSubtitleUrl(url: String) {
@@ -616,6 +618,7 @@ class WaylandVideoHost(
     }
 
     override fun property(name: String): String? = mpv.getProperty(name)
+    override fun cachedProperty(name: String): String? = mpv.cachedString(name)
     override fun setProperty(name: String, value: String) = mpv.setProperty(name, value)
 
     override fun setResizeMode(mode: com.nuvio.app.features.player.PlayerResizeMode) {
@@ -649,6 +652,8 @@ class WaylandVideoHost(
         val language: String?,
         val selected: Boolean,
         val forced: Boolean,
+        val codec: String?,
+        val external: Boolean,
     )
 
     private fun tracks(type: String): List<MpvTrack> {
@@ -663,6 +668,8 @@ class WaylandVideoHost(
                 language = jsonField(obj, "lang"),
                 selected = jsonField(obj, "selected") == "true",
                 forced = jsonField(obj, "forced") == "true",
+                codec = jsonField(obj, "codec"),
+                external = jsonField(obj, "external") == "true",
             )
         }
         return out
@@ -779,14 +786,22 @@ class WaylandVideoHost(
         }
 
     override fun subtitleTracks(): List<com.nuvio.app.features.player.SubtitleTrack> =
-        tracks("sub").mapIndexed { position, t ->
+        // External files are the addon subtitles, which the app lists on its
+        // own; stock keeps them out of the built-in list the same way.
+        tracks("sub").filterNot { it.external }.mapIndexed { position, t ->
+            val label = t.label("Subtitle")
             com.nuvio.app.features.player.SubtitleTrack(
                 index = position,
                 id = t.id.toString(),
-                label = t.label("Subtitle"),
+                label = label.takeUnless { it.equals(t.language, ignoreCase = true) }.orEmpty(),
                 language = t.language,
                 isSelected = t.selected,
-                isForced = t.forced,
+                isForced = t.forced || com.nuvio.app.features.player.inferForcedSubtitleTrack(
+                    label = label,
+                    language = t.language.orEmpty(),
+                    trackId = t.id.toString(),
+                ),
+                formatBadge = com.nuvio.app.features.player.subtitleFormatBadgeForCodec(t.codec),
             )
         }
 
@@ -843,6 +858,9 @@ class WaylandVideoHost(
             // already playing can be recognised and skipped -- see
             // selectAudioTrack. They change only when a track does.
             "aid", "sid",
+            // The selected subtitle's codec: ASS and text subtitles take the
+            // app's style differently (WaylandPlayerController.syncSubtitleTrackOverride).
+            "current-tracks/sub/codec",
             // As STRING this arrives as the full JSON blob -- pushed by the
             // core only when tracks actually change, never polled.
             "track-list",

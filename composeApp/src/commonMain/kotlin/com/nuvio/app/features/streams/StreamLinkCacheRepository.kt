@@ -23,6 +23,14 @@ data class CachedStreamLink(
     val contentLanguage: String? = null,
     val addonLogo: String? = null,
     val streamDescription: String? = null,
+    /** A built-in Usenet release's NZB, kept without its indexer's API key; [url] is then blank. */
+    val nzbUrl: String? = null,
+    /** The kept release's name, which its binge group and outcome are found by. */
+    val releaseTitle: String? = null,
+    val publishedAt: Long? = null,
+    /** The season and episode the kept release was searched by, when the episode's own numbering differs. */
+    val usenetSeason: Int? = null,
+    val usenetEpisode: Int? = null,
 )
 
 internal expect fun epochMs(): Long
@@ -64,12 +72,12 @@ object StreamLinkCacheRepository {
         contentLanguage: String? = null,
         addonLogo: String? = null,
         streamDescription: String? = null,
+        nzbUrl: String? = null,
+        releaseTitle: String? = null,
+        publishedAt: Long? = null,
+        usenetSeason: Int? = null,
+        usenetEpisode: Int? = null,
     ) {
-        if (url.isNotBlank() && url.hasLikelyExpiringPlaybackCredentials()) {
-            remove(contentKey)
-            return
-        }
-
         val entry = CachedStreamLink(
             url = url,
             streamName = streamName,
@@ -89,6 +97,11 @@ object StreamLinkCacheRepository {
             contentLanguage = contentLanguage,
             addonLogo = addonLogo,
             streamDescription = streamDescription,
+            nzbUrl = nzbUrl,
+            releaseTitle = releaseTitle,
+            publishedAt = publishedAt,
+            usenetSeason = usenetSeason,
+            usenetEpisode = usenetEpisode,
         )
         val payload = json.encodeToString(CachedStreamLink.serializer(), entry)
         StreamLinkCacheStorage.saveEntry(hashedKey(contentKey), payload)
@@ -112,11 +125,7 @@ object StreamLinkCacheRepository {
             StreamLinkCacheStorage.removeEntry(hashedKey(contentKey))
             return null
         }
-        if (entry.url.isNotBlank() && entry.url.hasLikelyExpiringPlaybackCredentials()) {
-            StreamLinkCacheStorage.removeEntry(hashedKey(contentKey))
-            return null
-        }
-        if (entry.url.isBlank() && entry.infoHash.isNullOrBlank()) {
+        if (entry.url.isBlank() && entry.infoHash.isNullOrBlank() && entry.nzbUrl.isNullOrBlank()) {
             StreamLinkCacheStorage.removeEntry(hashedKey(contentKey))
             return null
         }

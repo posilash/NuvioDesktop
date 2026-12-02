@@ -19,7 +19,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import com.nuvio.app.features.autosync.AutoSyncMpvCoordinator
 import com.nuvio.app.features.autosync.DesktopAutoSyncMpvPlatform
-import com.nuvio.app.features.autosync.withAutoSyncMessage
 import com.nuvio.app.features.player.AudioTrack
 import com.nuvio.app.features.player.sanitizePlaybackHeaders
 import com.nuvio.app.features.player.PlayerChapter
@@ -66,40 +65,6 @@ internal fun WaylandPlayerSurface(
     onError: (String?) -> Unit,
 ) {
     val bridge = WaylandVideoBridge.delegate
-    // The party panel's local profile picture is encoded off-thread
-    // (WebviewImages); when it lands the controls are pushed again with it.
-    var imagesReady by remember { mutableIntStateOf(0) }
-    val onImageReady: () -> Unit = { imagesReady++ }
-
-    // AutoSync of external subtitles, wired as stock's NativePlayerSurface
-    // does: it wraps the controller, and its messages ride the chrome's own
-    // notification, since a toast from the scene would sit under the chrome.
-    val latestExternalSubtitles = rememberUpdatedState(externalSubtitles)
-    val latestPlayerControlsState = rememberUpdatedState(playerControlsState)
-    val autoSyncScope = rememberCoroutineScope()
-    val autoSyncPlatform = remember {
-        DesktopAutoSyncMpvPlatform(
-            currentNotificationToken = { latestPlayerControlsState.value.notificationToken },
-        )
-    }
-    val playbackHeaders = remember(sourceHeaders) { sanitizePlaybackHeaders(sourceHeaders) }
-    val autoSyncCoordinator = remember(sourceUrl, playbackHeaders, autoSyncScope) {
-        AutoSyncMpvCoordinator(
-            scope = autoSyncScope,
-            sourceUrl = sourceUrl,
-            sourceHeaders = playbackHeaders,
-            getSubtitleHeaders = { subtitleUrl ->
-                latestExternalSubtitles.value.firstOrNull { it.url == subtitleUrl }?.headers.orEmpty()
-            },
-            getPreferredLanguage = { PlayerSettingsRepository.uiState.value.preferredSubtitleLanguage },
-            platform = autoSyncPlatform,
-        )
-    }
-    DisposableEffect(autoSyncCoordinator) {
-        onDispose { autoSyncCoordinator.dispose() }
-    }
-    val controlsState = playerControlsState.withAutoSyncMessage(autoSyncPlatform.message)
-
     if (bridge == null) {
         // Should not happen: PlatformPlayerSurface only routes here when a
         // delegate is installed. Fail loudly rather than showing a black box.
@@ -107,6 +72,45 @@ internal fun WaylandPlayerSurface(
         return
     }
 
+    // The party panel's local profile picture is encoded off-thread
+    // (WebviewImages); when it lands the controls are pushed again with it.
+    var imagesReady by remember { mutableIntStateOf(0) }
+    val onImageReady: () -> Unit = { imagesReady++ }
+
+    // AutoSync of external subtitles, wired as stock's NativePlayerSurface
+    // does: it wraps the controller, with the audio-sampling fallback built
+    // on this bridge rather than stock's native controller.
+    val latestExternalSubtitles = rememberUpdatedState(externalSubtitles)
+    val autoSyncScope = rememberCoroutineScope()
+    val playbackHeaders = remember(sourceHeaders) { sanitizePlaybackHeaders(sourceHeaders) }
+    val controller = remember(bridge) { WaylandPlayerController(bridge) }
+    val autoSyncCoordinator = remember(sourceUrl, playbackHeaders, autoSyncScope) {
+        val subtitleHeaders: (String) -> Map<String, String> = { subtitleUrl ->
+            latestExternalSubtitles.value.firstOrNull { it.url == subtitleUrl }?.headers.orEmpty()
+        }
+        AutoSyncMpvCoordinator(
+            scope = autoSyncScope,
+            sourceUrl = sourceUrl,
+            sourceHeaders = playbackHeaders,
+            getSubtitleHeaders = subtitleHeaders,
+            getPreferredLanguage = { PlayerSettingsRepository.uiState.value.preferredSubtitleLanguage },
+            platform = DesktopAutoSyncMpvPlatform,
+            audioFallbackFactory = {
+                createWaylandAudioSyncFallback(
+                    scope = autoSyncScope,
+                    bridge = bridge,
+                    controller = controller,
+                    sourceUrl = sourceUrl,
+                    sourceHeaders = playbackHeaders,
+                    getSubtitleHeaders = subtitleHeaders,
+                )
+            },
+        )
+    }
+    DisposableEffect(autoSyncCoordinator) {
+        onDispose { autoSyncCoordinator.dispose() }
+    }
+    val controlsState = playerControlsState
     // Read here, in the composable body, so the commit-phase effect below can
     // hand the chrome this session's state in the same breath as open().
     val fullscreenNow = com.nuvio.app.core.ui.isFullscreenActionActive()
@@ -146,7 +150,6 @@ internal fun WaylandPlayerSurface(
         }
     }
 
-    val controller = remember(bridge) { WaylandPlayerController(bridge) }
     val readyController = remember(controller, autoSyncCoordinator) {
         // setSubtitleUri replaces the external subtitles, so the retimed copy takes the original's place.
         autoSyncCoordinator.wrap(controller) { _, path -> controller.setSubtitleUri(path) }
@@ -196,6 +199,7 @@ internal fun WaylandPlayerSurface(
                 playbackSpeed = s.playbackSpeed,
                 volumeLevel = s.volumeLevel,
             )
+            controller.syncSubtitleTrackOverride()
             if (snapshot != lastPushed) {
                 lastPushed = snapshot
                 onSnapshot(snapshot)
@@ -341,6 +345,13 @@ private class WaylandPlayerController(
     override fun setPlaybackSpeed(speed: Float) = bridge.setSpeed(speed)
     override fun setMuted(muted: Boolean) = bridge.setMuted(muted)
 
+    // Stock's adjustFallbackVolume: a step on the chrome's 0..2 level scale.
+    override fun adjustVolumeBy(deltaFraction: Float): Boolean {
+        val current = bridge.snapshot().volumeLevel ?: 1f
+        bridge.setVolumeFraction((current + deltaFraction).coerceDesktopPlayerVolumeLevel())
+        return true
+    }
+
     override fun retry() {
         // mpv recovers from transient stream errors on its own; a seek to the
         // current position is the cheapest nudge that forces a re-read.
@@ -387,31 +398,88 @@ private class WaylandPlayerController(
     // setSubtitleAppearance in player_bridge.cpp). They override the user's
     // mpv.conf styling whenever the style panel applies.
     override fun applySubtitleStyle(style: SubtitleStyleState, useLibass: Boolean) {
+        val shadow = style.toMpvSubtitleShadow()
         val background = style.backgroundColor.toMpvColorString()
-        bridge.setProperty("sub-ass-override", "scale")
         bridge.setProperty("sub-color", style.textColor.toMpvColorString())
-        bridge.setProperty("sub-border-color", style.outlineColor.toMpvColorString())
+        bridge.setProperty("sub-border-color", shadow.outlineColor)
         bridge.setProperty("sub-back-color", background)
         bridge.setProperty(
             "sub-border-style",
             if (background.startsWith("#00")) "outline-and-shadow" else "background-box",
         )
-        bridge.setProperty("sub-border-size", (if (style.outlineEnabled) style.outlineWidth.toFloat() else 0f).toString())
+        bridge.setProperty("sub-border-size", shadow.outlineSize.toString())
         bridge.setProperty("sub-bold", if (style.bold) "yes" else "no")
         bridge.setProperty("sub-font-size", style.toMpvSubtitleFontSize().toString())
-        bridge.setProperty("sub-pos", style.toMpvSubtitlePosition().toString())
         bridge.setProperty("sub-filter-sdh", if (style.stripSdh) "yes" else "no")
         bridge.setProperty("sub-filter-sdh-harder", if (style.stripSdh) "yes" else "no")
         val fontsDir = SubtitleFontResolver.fontsDir()
         if (fontsDir.isNotEmpty()) bridge.setProperty("sub-fonts-dir", fontsDir)
         bridge.setProperty("sub-font", SubtitleFontResolver.mpvFontName(style.appearance.fontId))
-        val shadowAlpha = if (style.appearance.shadowEnabled) style.appearance.shadowOpacity * 255 / 100 else 0
-        bridge.setProperty("sub-shadow-color", "#" + shadowAlpha.toHexByte() + "000000")
-        bridge.setProperty(
-            "sub-shadow-offset",
-            (if (style.appearance.shadowEnabled) style.appearance.shadowSize.toFloat() else 0f).toString(),
+        bridge.setProperty("sub-shadow-color", shadow.color)
+        bridge.setProperty("sub-shadow-offset", shadow.offset.toString())
+        bridge.setProperty("sub-blur", shadow.blur.toString())
+        appliedStyle = AppliedSubtitleStyle(
+            useLibass = useLibass,
+            bold = style.bold,
+            fontSize = style.toMpvSubtitleFontSize(),
+            position = style.toMpvSubtitlePosition(),
         )
+        trackOverride = null
+        syncSubtitleTrackOverride()
     }
+
+    private data class AppliedSubtitleStyle(
+        val useLibass: Boolean,
+        val bold: Boolean,
+        val fontSize: Float,
+        val position: Int,
+    )
+
+    private data class TrackOverride(
+        val assOverride: String,
+        val styleOverride: String,
+        val scale: Double,
+        val position: Int,
+    )
+
+    @Volatile private var appliedStyle: AppliedSubtitleStyle? = null
+    @Volatile private var trackOverride: TrackOverride? = null
+
+    /**
+     * Stock's syncLinuxSubtitleTrackOverride: text subtitles take the app's
+     * position and size; ASS keeps its own styling, scaled to the app's size,
+     * or is forced to the app's style when libass rendering is off. Depends
+     * on the selected track's codec, so it runs from the snapshot loop and
+     * only writes what changed.
+     */
+    fun syncSubtitleTrackOverride() {
+        val style = appliedStyle ?: return
+        val codec = bridge.cachedProperty("current-tracks/sub/codec")?.lowercase().orEmpty()
+        val isAss = codec == "ass" || codec == "ssa"
+        val assScale = style.fontSize / 54.0
+        val assOverride = when {
+            !isAss -> "no"
+            !style.useLibass -> "force"
+            kotlin.math.abs(assScale - 1.0) <= 0.001 -> "no"
+            else -> "scale"
+        }
+        val wanted = TrackOverride(
+            assOverride = assOverride,
+            styleOverride = if (assOverride == "force") (if (style.bold) "Bold=1" else "Bold=0") else "",
+            scale = if (assOverride == "scale") assScale else 1.0,
+            position = if (assOverride == "scale") 100 else style.position,
+        )
+        val applied = trackOverride
+        if (applied == wanted) return
+        if (applied?.assOverride != wanted.assOverride) bridge.setProperty("sub-ass-override", wanted.assOverride)
+        if (applied?.styleOverride != wanted.styleOverride) {
+            bridge.setProperty("sub-ass-style-overrides", wanted.styleOverride)
+        }
+        if (applied?.scale != wanted.scale) bridge.setProperty("sub-scale", wanted.scale.toString())
+        if (applied?.position != wanted.position) bridge.setProperty("sub-pos", wanted.position.toString())
+        trackOverride = wanted
+    }
+
     override fun setSubtitleDelayMs(delayMs: Int) = bridge.setSubtitleDelayMs(delayMs)
 
     override fun setSubtitleVisible(visible: Boolean) =
@@ -481,4 +549,40 @@ private fun handleWaylandFallbackAction(
             bridge.setVolumeFraction(((bridge.snapshot().volumeLevel ?: 1f) + 0.05f).coerceIn(0f, 1f))
         else -> Unit
     }
+}
+
+/** Stock's createDesktopAudioSyncFallback, reading playback state from the bridge. */
+private fun createWaylandAudioSyncFallback(
+    scope: kotlinx.coroutines.CoroutineScope,
+    bridge: WaylandVideoBridge.Delegate,
+    controller: WaylandPlayerController,
+    sourceUrl: String,
+    sourceHeaders: Map<String, String>,
+    getSubtitleHeaders: (String) -> Map<String, String>,
+): com.nuvio.app.features.autosync.AutoSyncMpvAudioFallback? {
+    com.nuvio.app.features.audiosync.ensureAudioSyncInitialized()
+    if (!com.nuvio.app.features.audiosync.AudioSyncSettings.fallbackEnabled.value) return null
+    val host = object : com.nuvio.app.features.audiosync.MpvSpotAudioSyncHost {
+        override fun positionMs(): Long = bridge.snapshot().positionMs
+        override fun durationMs(): Long = bridge.snapshot().durationMs
+        override fun isPlaying(): Boolean = bridge.snapshot().isPlaying
+        override fun selectedAudioLanguage(): String? =
+            controller.getAudioTracks().firstOrNull { it.isSelected }?.language?.takeIf { it.isNotBlank() }
+        override fun replaceSubtitle(replacedUrl: String, path: String) = controller.setSubtitleUri(path)
+        override fun setSubtitleDelayMs(delayMs: Int) = controller.setSubtitleDelayMs(delayMs)
+        override suspend fun writeSubtitleFile(fileName: String, stalePrefix: String, content: String): String? =
+            DesktopAutoSyncMpvPlatform.writeSubtitleFile(fileName, stalePrefix, content)
+    }
+    val urls = Regex("""https?://[^\s]+""")
+    val log = co.touchlab.kermit.Logger.withTag("NuvioAudioSync")
+    return com.nuvio.app.features.audiosync.MpvSpotAudioSyncFallback(
+        scope = scope,
+        host = host,
+        reader = com.nuvio.app.features.audiosync.LibmpvSpotReader,
+        recognizers = com.nuvio.app.features.audiosync.DesktopAudioSyncRecognizers,
+        sourceUrl = sourceUrl,
+        sourceHeaders = sourceHeaders,
+        getSubtitleHeaders = getSubtitleHeaders,
+        log = { message -> log.d { urls.replace(message, "<url>") } },
+    )
 }

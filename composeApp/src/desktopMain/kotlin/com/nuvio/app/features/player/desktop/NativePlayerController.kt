@@ -31,6 +31,7 @@ import com.nuvio.app.features.player.SubtitleOutlineColorSwatches
 import com.nuvio.app.features.player.SubtitleStyleState
 import com.nuvio.app.features.player.SubtitleTrack
 import com.nuvio.app.features.player.inferForcedSubtitleTrack
+import com.nuvio.app.features.player.subtitleFormatBadgeForCodec
 import com.nuvio.app.features.player.toStorageHexString
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
@@ -41,6 +42,7 @@ import java.awt.event.WindowEvent
 import java.util.concurrent.CountDownLatch
 import javax.swing.SwingUtilities
 import kotlin.concurrent.Volatile
+import kotlin.math.roundToInt
 
 internal typealias NativePlayerCreate = (
     Long,
@@ -51,14 +53,15 @@ internal typealias NativePlayerCreate = (
     String,
     Int,
     Boolean,
+    Boolean,
     NativePlayerEventSink,
 ) -> Long
 
 internal class NativePlayerController(
     private val host: NativePlayerHost,
-    private val nativeCreate: NativePlayerCreate = { hostViewPtr, source, headers, playWhenReady, positionMs, controlsUrl, decoder, rtx, sink ->
+    private val nativeCreate: NativePlayerCreate = { hostViewPtr, source, headers, playWhenReady, positionMs, controlsUrl, decoder, rtx, rtxHdr, sink ->
         NativePlayerBridge.ensureLoaded()
-        NativePlayerBridge.create(hostViewPtr, source, headers, playWhenReady, positionMs, controlsUrl, decoder, rtx, sink)
+        NativePlayerBridge.create(hostViewPtr, source, headers, playWhenReady, positionMs, controlsUrl, decoder, rtx, rtxHdr, sink)
     },
     private val nativeDispose: (Long) -> Unit = NativePlayerBridge::dispose,
     private val nativeSeekTo: (Long, Long) -> Unit = NativePlayerBridge::seekTo,
@@ -123,9 +126,15 @@ internal class NativePlayerController(
     private var onEvent: (String, Double) -> Boolean = { _, _ -> false }
     private var onScrubChange: (Long) -> Boolean = { false }
     private var onScrubFinished: (Long) -> Boolean = { false }
-    private val eventSink = NativePlayerEventSink { type, value ->
+    private fun eventSinkFor(source: PendingSource) = NativePlayerEventSink { type, value ->
         SwingUtilities.invokeLater {
-            handlePlayerEvent(type, value)
+            if (type == "mpvEndFileError") {
+                if (!releaseRequested && pendingSource === source) {
+                    source.onError("Playback failed (mpv error ${value.toInt()}).")
+                }
+            } else {
+                handlePlayerEvent(type, value)
+            }
         }
     }
 
@@ -136,6 +145,7 @@ internal class NativePlayerController(
         initialPositionMs: Long,
         decoderPriority: Int,
         nvidiaRtxSuperResolutionEnabled: Boolean,
+        nvidiaRtxHdrEnabled: Boolean = false,
         onError: (String?) -> Unit,
     ) {
         val pending = PendingSource(
@@ -145,6 +155,7 @@ internal class NativePlayerController(
             initialPositionMs = initialPositionMs.coerceAtLeast(0L),
             decoderPriority = decoderPriority,
             nvidiaRtxSuperResolutionEnabled = nvidiaRtxSuperResolutionEnabled,
+            nvidiaRtxHdrEnabled = nvidiaRtxHdrEnabled,
             onError = onError,
         )
         var terminalFailure: String? = null
@@ -319,7 +330,8 @@ internal class NativePlayerController(
                         NativePlayerBridge.controlsPageUrl,
                         pending.decoderPriority,
                         pending.nvidiaRtxSuperResolutionEnabled,
-                        eventSink,
+                        pending.nvidiaRtxHdrEnabled,
+                        eventSinkFor(pending),
                     ).also { if (it == 0L) error("Native player did not return a handle.") }
                 }.onSuccess { created ->
                     val accepted = synchronized(lifecycleLock) {
@@ -637,6 +649,11 @@ internal class NativePlayerController(
 
     fun togglePictureInPictureFromShortcut() {
         DesktopPlayerPictureInPicture.toggle()
+    }
+
+    override fun adjustVolumeBy(deltaFraction: Float): Boolean {
+        adjustFallbackVolume(deltaFraction * 100f)
+        return true
     }
 
     @Synchronized
@@ -997,6 +1014,7 @@ internal class NativePlayerController(
             initialPositionMs = pending.initialPositionMs,
             decoderPriority = pending.decoderPriority,
             nvidiaRtxSuperResolutionEnabled = pending.nvidiaRtxSuperResolutionEnabled,
+            nvidiaRtxHdrEnabled = pending.nvidiaRtxHdrEnabled,
             onError = pending.onError,
         )
     }
@@ -1036,21 +1054,38 @@ internal class NativePlayerController(
         return mpvMediaInfo { name -> NativePlayerBridge.stringProperty(current, name).takeIf { it.isNotBlank() } }
     }
 
-    override fun getSubtitleTracks(): List<SubtitleTrack> =
-        decodeTracks { NativePlayerBridge.subtitleTracksJson(it) }.map { track ->
-            SubtitleTrack(
-                index = track.index,
-                id = track.id,
-                label = track.label,
-                language = track.language.takeUnless(String::isBlank),
-                isSelected = track.selected,
-                isForced = track.forced || inferForcedSubtitleTrack(
-                    label = track.label,
-                    language = track.language,
-                    trackId = track.id,
-                ),
-            )
-        }
+    override fun getSubtitleTracks(): List<SubtitleTrack> {
+        val externalTrackIds = externalSubtitleTrackIds()
+        return decodeTracks { NativePlayerBridge.subtitleTracksJson(it) }
+            .filterNot { it.id in externalTrackIds }
+            .map { track ->
+                SubtitleTrack(
+                    index = track.index,
+                    id = track.id,
+                    label = track.label.takeUnless { it.equals(track.language, ignoreCase = true) }.orEmpty(),
+                    language = track.language.takeUnless(String::isBlank),
+                    isSelected = track.selected,
+                    isForced = track.forced || inferForcedSubtitleTrack(
+                        label = track.label,
+                        language = track.language,
+                        trackId = track.id,
+                    ),
+                    formatBadge = subtitleFormatBadgeForCodec(track.codec),
+                )
+            }
+    }
+
+    private fun externalSubtitleTrackIds(): Set<String> {
+        val current = handle.takeIf { it != 0L } ?: return emptySet()
+        val count = NativePlayerBridge.stringProperty(current, "track-list/count").toIntOrNull() ?: return emptySet()
+        return (0 until count)
+            .filter { index ->
+                NativePlayerBridge.stringProperty(current, "track-list/$index/type") == "sub" &&
+                    NativePlayerBridge.stringProperty(current, "track-list/$index/external") == "yes"
+            }
+            .map { index -> NativePlayerBridge.stringProperty(current, "track-list/$index/id") }
+            .toSet()
+    }
 
     override fun applyAudioLanguagePreferences(languages: List<String>) {
         handle.takeIf { it != 0L }?.let { NativePlayerBridge.setAudioLanguages(it, languages.joinToString(",")) }
@@ -1127,11 +1162,15 @@ internal class NativePlayerController(
         }
     }
 
+    override val supportsAssStyleCustomization = true
+
+    override val rendersAssNatively = true
+
     override fun applySubtitleStyle(style: SubtitleStyleState, useLibass: Boolean) {
         pendingSubtitleStyle = style
-        pendingUseLibass = useLibass
+        pendingUseLibass = !style.appearance.customizeAss
         handle.takeIf { it != 0L }?.let { current ->
-            applySubtitleStyle(current, style, useLibass)
+            applySubtitleStyle(current, style, !style.appearance.customizeAss)
         }
     }
 
@@ -1146,25 +1185,26 @@ internal class NativePlayerController(
     }
 
     private fun applySubtitleStyle(handle: Long, style: SubtitleStyleState, useLibass: Boolean) {
+        val shadow = style.toMpvSubtitleShadow()
         NativePlayerBridge.applySubtitleStyle(
             handle = handle,
             textColor = style.textColor.toMpvColorString(),
             backgroundColor = style.backgroundColor.toMpvColorString(),
-            outlineColor = style.outlineColor.toMpvColorString(),
-            outlineSize = if (style.outlineEnabled) style.outlineWidth.toFloat() else 0f,
+            outlineColor = shadow.outlineColor,
+            outlineSize = shadow.outlineSize,
             bold = style.bold,
             fontSize = style.toMpvSubtitleFontSize(),
             subPos = style.toMpvSubtitlePosition(),
             useLibass = useLibass,
             stripSdh = style.stripSdh,
         )
-        val shadowAlpha = if (style.appearance.shadowEnabled) (style.appearance.shadowOpacity * 255 / 100) else 0
         NativePlayerBridge.setSubtitleAppearance(
             handle = handle,
             font = SubtitleFontResolver.mpvFontName(style.appearance.fontId),
             fontsDir = SubtitleFontResolver.fontsDir(),
-            shadowColor = "#" + shadowAlpha.toHexByte() + "000000",
-            shadowOffset = if (style.appearance.shadowEnabled) style.appearance.shadowSize.toFloat() else 0f,
+            shadowColor = shadow.color,
+            shadowOffset = shadow.offset,
+            shadowBlur = shadow.blur,
         )
     }
 
@@ -1201,6 +1241,7 @@ private data class NativeMpvTrack(
     val id: String = "",
     val label: String = "",
     val language: String = "",
+    val codec: String = "",
     val selected: Boolean = false,
     val forced: Boolean = false,
 )
@@ -1231,8 +1272,43 @@ internal fun Color.toMpvColorString(): String {
 internal fun SubtitleStyleState.toMpvSubtitlePosition(): Int =
     (100 - (bottomOffset / 2)).coerceIn(0, 150)
 
+private const val OUTLINED_SHADOW_OPACITY_SCALE = 0.47f
+
+internal data class MpvSubtitleShadow(
+    val color: String,
+    val offset: Float,
+    val blur: Float,
+    val outlineColor: String,
+    val outlineSize: Float,
+)
+
+internal fun SubtitleStyleState.toMpvSubtitleShadow(): MpvSubtitleShadow {
+    val outlineSize = if (outlineEnabled) outlineWidth.toFloat() else 0f
+    val outlineColor = outlineColor.toMpvColorString()
+    if (!appearance.shadowEnabled) {
+        return MpvSubtitleShadow(
+            color = "#00000000",
+            offset = 0f,
+            blur = 0f,
+            outlineColor = outlineColor,
+            outlineSize = outlineSize,
+        )
+    }
+    val softened = backgroundColor.alpha == 0f
+    val needsGlyphGuard = softened && outlineSize == 0f
+    val opacityScale = if (softened && !needsGlyphGuard) OUTLINED_SHADOW_OPACITY_SCALE else 1f
+    val shadowAlpha = (appearance.shadowOpacity * 255 / 100 * opacityScale).roundToInt().coerceIn(0, 255)
+    return MpvSubtitleShadow(
+        color = "#" + shadowAlpha.toHexByte() + "000000",
+        offset = appearance.shadowSize.toFloat(),
+        blur = if (softened) (appearance.shadowSize * 0.5f + 1f).coerceIn(1.5f, 4f) else 0f,
+        outlineColor = if (needsGlyphGuard) "#00000000" else outlineColor,
+        outlineSize = if (needsGlyphGuard) 1f else outlineSize,
+    )
+}
+
 internal fun SubtitleStyleState.toMpvSubtitleFontSize(): Float =
-    (fontSizeSp * 3f).coerceIn(18f, 96f)
+    (fontSizeSp * 3f).coerceIn(18f, 120f)
 
 internal fun Int.toHexByte(): String {
     val digits = "0123456789ABCDEF"
@@ -1250,6 +1326,7 @@ private data class PendingSource(
     val initialPositionMs: Long,
     val decoderPriority: Int,
     val nvidiaRtxSuperResolutionEnabled: Boolean,
+    val nvidiaRtxHdrEnabled: Boolean,
     val onError: (String?) -> Unit,
 )
 
@@ -1355,6 +1432,14 @@ internal fun PlayerControlsState.toControlsJson(isFullscreen: Boolean, onImageRe
         append(',')
         appendJsonField("mutedLabel", mutedLabel)
         append(',')
+        appendJsonField("muteLabel", muteLabel)
+        append(',')
+        appendJsonField("unmuteLabel", unmuteLabel)
+        append(',')
+        appendJsonField("showRemainingTimeLabel", showRemainingTimeLabel)
+        append(',')
+        appendJsonField("showElapsedTimeLabel", showElapsedTimeLabel)
+        append(',')
         appendJsonField("volumeLevelLabelFormat", volumeLevelLabelFormat)
         append(',')
         appendJsonField("submitIntroLabel", submitIntroLabel)
@@ -1430,6 +1515,8 @@ internal fun PlayerControlsState.toControlsJson(isFullscreen: Boolean, onImageRe
         appendJsonField("subtitleAddonsTabLabel", subtitleAddonsTabLabel)
         append(',')
         appendJsonField("subtitleStyleTabLabel", subtitleStyleTabLabel)
+        append(',')
+        appendJsonField("customSubtitleStyleLabel", customSubtitleStyleLabel)
         append(',')
         appendJsonField("forcedLabel", forcedLabel)
         append(',')
@@ -1680,6 +1767,10 @@ internal fun PlayerControlsState.toControlsJson(isFullscreen: Boolean, onImageRe
         append(',')
         appendJsonField("useCustomSubtitles", useCustomSubtitles)
         append(',')
+        appendJsonField("showCustomSubtitleStyleToggle", showCustomSubtitleStyleToggle)
+        append(',')
+        appendJsonField("customSubtitleStylingEnabled", customSubtitleStylingEnabled)
+        append(',')
         appendJsonField("subtitleDelayMs", subtitleDelayMs)
         append(',')
         appendJsonField("hasSelectedAddonSubtitle", hasSelectedAddonSubtitle)
@@ -1721,6 +1812,8 @@ internal fun PlayerControlsState.toControlsJson(isFullscreen: Boolean, onImageRe
             append('}')
         }
         append(',')
+        appendJsonField("chapterTitleEnabled", chapterTitleEnabled)
+        append(',')
         appendJsonField("chaptersLabel", chaptersLabel)
         append(',')
         appendJsonField("chaptersPanelTitle", chaptersPanelTitle)
@@ -1728,6 +1821,12 @@ internal fun PlayerControlsState.toControlsJson(isFullscreen: Boolean, onImageRe
         appendJsonField("chapterRemainingTemplate", chapterRemainingTemplate)
         append(',')
         appendJsonField("autoSyncedLabel", autoSyncedLabel)
+        append(',')
+        appendJsonField("subtitleSyncState", subtitleSyncState)
+        append(',')
+        appendJsonField("subtitleSyncStateLabel", subtitleSyncStateLabel)
+        append(',')
+        appendJsonField("subtitleSyncStatusTitle", subtitleSyncStatusTitle)
         append(',')
         appendJsonField("streamInfoLabel", streamInfoLabel)
         append(',')
@@ -1946,6 +2045,8 @@ private fun StringBuilder.appendSubtitleOptionItemJson(item: PlayerControlSubtit
     appendJsonField("title", item.title)
     append(',')
     appendJsonField("metadata", item.metadata)
+    append(',')
+    appendJsonField("formatBadge", item.formatBadge)
     append(',')
     appendJsonField("isSelected", item.isSelected)
     append(',')

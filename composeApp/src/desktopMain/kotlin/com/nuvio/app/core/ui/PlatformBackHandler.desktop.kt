@@ -2,29 +2,23 @@ package com.nuvio.app.core.ui
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.navigationevent.DirectNavigationEventInput
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.navigationevent.NavigationEventInfo
-import androidx.navigationevent.compose.LocalNavigationEventDispatcherOwner
 import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
 
 /**
- * Back from the Wayland host, which feeds Backspace that nothing else wanted.
- * It goes through the same dispatcher as Esc and mouse Back, so open dialogs
- * still take it before screen-level handlers.
+ * Back from the Wayland host, which feeds it Escape and Backspace that nothing
+ * in the scene consumed. The host has no AWT key dispatch, so upstream's
+ * Escape dispatcher (DesktopKeyboardShortcutHost) never sees its keys; this
+ * runs the same handler that dispatcher would, so open dialogs and settings
+ * pages still close before the app navigates back.
  */
 object DesktopBackDispatcher {
-    private val input = DirectNavigationEventInput()
-
-    fun back() = input.backCompleted()
-
-    @Composable
-    fun Install() {
-        val dispatcher = LocalNavigationEventDispatcherOwner.current?.navigationEventDispatcher
-        DisposableEffect(dispatcher) {
-            dispatcher?.addInput(input)
-            onDispose { dispatcher?.removeInput(input) }
-        }
+    fun back() {
+        DesktopEscapeShortcut.onBack?.invoke()
     }
 }
 
@@ -40,4 +34,18 @@ actual fun PlatformBackHandler(
         isBackEnabled = enabled,
         onBackCompleted = onBack,
     )
+
+    // Escape is observed by an AWT dispatcher before Compose sees it, so register the same modal
+    // handler there. The most recently enabled handler wins (dialogs, sheets, settings sub-pages).
+    // A stable lambda is pushed so recompositions do not leave stale handlers from disposed
+    // compositions in the stack.
+    val currentOnBack by rememberUpdatedState(onBack)
+    val escapeHandler = remember { { currentOnBack() } }
+    DisposableEffect(enabled, escapeHandler) {
+        if (!enabled) {
+            return@DisposableEffect onDispose {}
+        }
+        DesktopEscapeShortcut.push(escapeHandler)
+        onDispose { DesktopEscapeShortcut.pop(escapeHandler) }
+    }
 }

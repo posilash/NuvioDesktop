@@ -43,7 +43,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.foundation.layout.Row
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -54,6 +56,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
@@ -64,10 +68,13 @@ import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nuvio.app.core.ui.DisintegrationRequest
 import com.nuvio.app.core.ui.LocalNuvioNavBarScrollState
-import com.nuvio.app.core.ui.NuvioLoadingIndicator
 import com.nuvio.app.core.ui.NuvioNavBarScrollState
 import com.nuvio.app.core.ui.NuvioTokens
 import com.nuvio.app.core.ui.nuvio
+import com.nuvio.app.core.ui.nuvioFocusBorder
+import com.nuvio.app.core.ui.nuvioTrackTopBarFocus
+import com.nuvio.app.controller.ControllerFocusZone
+import com.nuvio.app.controller.controllerFocusable
 import com.nuvio.app.features.cloud.CloudLibraryContentType
 import com.nuvio.app.features.cloud.CloudLibraryFile
 import com.nuvio.app.features.cloud.CloudLibraryItem
@@ -87,12 +94,10 @@ import com.nuvio.app.features.profiles.AvatarCatalogItem
 import com.nuvio.app.features.profiles.AvatarRepository
 import com.nuvio.app.features.profiles.MAX_PROFILES
 import com.nuvio.app.features.profiles.NuvioProfile
-import com.nuvio.app.features.profiles.ProfileBackgroundBackdrop
 import com.nuvio.app.features.profiles.ProfileRepository
 import com.nuvio.app.features.profiles.ProfileSwitcherTab
 import com.nuvio.app.features.profiles.SidebarProfileSwitcherStack
 import com.nuvio.app.features.search.SearchScreen
-import com.nuvio.app.features.settings.AppBrandWordmark
 import com.nuvio.app.features.settings.NavBarStyle
 import com.nuvio.app.features.settings.SettingsScreen
 import com.nuvio.app.features.settings.ThemeSettingsRepository
@@ -104,7 +109,6 @@ import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeEffect
 import kotlinx.coroutines.flow.Flow
 import nuvio.composeapp.generated.resources.Res
-import nuvio.composeapp.generated.resources.app_brand_name
 import nuvio.composeapp.generated.resources.compose_nav_calendar
 import nuvio.composeapp.generated.resources.compose_nav_home
 import nuvio.composeapp.generated.resources.compose_nav_library
@@ -238,11 +242,15 @@ internal fun AppTabHost(
         active = state.tabsRouteActiveState.value,
         profileId = state.profileId,
     ) { tab ->
+        // The content entry must live on the selected screen, not on the tab host: RootTabHost keeps
+        // previously visited tabs composed but unplaced, and focusing a container whose first child
+        // is an unplaced pane leaves focus on the container itself (no ring, no way out with arrows).
+        val contentModifier = Modifier.fillMaxSize()
         when (tab) {
             AppScreenTab.Home -> {
                 key(state.homeContentGeneration) {
                     HomeScreen(
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = contentModifier,
                         topChromePadding = state.topChromePadding,
                         animateCollectionGifs = state.tabsRouteActiveState.value && selectedTab == AppScreenTab.Home,
                         scrollToTopRequests = requests.homeScrollToTopRequests,
@@ -260,7 +268,7 @@ internal fun AppTabHost(
 
             AppScreenTab.Search -> {
                 SearchScreen(
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = contentModifier,
                     topChromePadding = state.topChromePadding,
                     listState = state.searchListState,
                     onPosterClick = actions.onPosterClick,
@@ -272,7 +280,7 @@ internal fun AppTabHost(
 
             AppScreenTab.Library -> {
                 LibraryScreen(
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = contentModifier,
                     topChromePadding = state.topChromePadding,
                     scrollToTopRequests = requests.libraryScrollToTopRequests,
                     onPosterClick = actions.onLibraryPosterClick,
@@ -290,7 +298,7 @@ internal fun AppTabHost(
 
             AppScreenTab.Calendar -> {
                 CalendarScreen(
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = contentModifier,
                     topChromePadding = state.topChromePadding,
                     onShowClick = { episode -> actions.onCalendarEpisodeClick?.invoke(episode) },
                 )
@@ -298,7 +306,7 @@ internal fun AppTabHost(
 
             AppScreenTab.Settings -> {
                 SettingsScreen(
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = contentModifier,
                     topChromePadding = state.topChromePadding,
                     rootActionRequests = requests.settingsRootActionRequests,
                     requestedPageName = state.requestedSettingsPageName,
@@ -351,7 +359,9 @@ internal fun TabletFloatingTopBar(
     val hasSettingsDrawer = selectedTab == AppScreenTab.Settings && (windowWidth == null || windowWidth >= 960.dp)
     val supportsScrollFrostedHaze = selectedTab == AppScreenTab.Home || hasSettingsDrawer
     val scrollThreshold = if (selectedTab == AppScreenTab.Settings) 70f else 35f
-    val isScrolledAwayFromTop = scrollState != null && scrollState.totalScrollOffset > scrollThreshold
+    val isScrolledAwayFromTop by remember(scrollState, scrollThreshold) {
+        derivedStateOf { (scrollState?.totalScrollOffset ?: 0f) > scrollThreshold }
+    }
     val isScrolled = supportsScrollFrostedHaze && isScrolledAwayFromTop
     val isFrosted = isScrolled || isHovered || isProfileSwitcherOpen
 
@@ -472,6 +482,7 @@ internal fun TabletFloatingTopBar(
     Box(
         modifier = modifier
             .fillMaxWidth()
+            .nuvioTrackTopBarFocus()
             .padding(top = statusBarPadding + baseTopPadding, bottom = tokens.spacing.controlGap),
         contentAlignment = Alignment.TopCenter,
     ) {
@@ -525,6 +536,7 @@ internal fun TabletFloatingTopBar(
                     TabletTopPillItem(
                         label = stringResource(Res.string.compose_nav_home),
                         selected = selectedTab == AppScreenTab.Home,
+                        focusId = "top_nav_home",
                         onClick = { onTabSelected(AppScreenTab.Home) },
                         labelFraction = labelFraction,
                         pillHeight = pillHeight,
@@ -547,6 +559,7 @@ internal fun TabletFloatingTopBar(
                     TabletTopPillItem(
                         label = stringResource(Res.string.compose_nav_search),
                         selected = selectedTab == AppScreenTab.Search,
+                        focusId = "top_nav_search",
                         onClick = { onTabSelected(AppScreenTab.Search) },
                         labelFraction = labelFraction,
                         pillHeight = pillHeight,
@@ -569,6 +582,7 @@ internal fun TabletFloatingTopBar(
                     TabletTopPillItem(
                         label = stringResource(Res.string.compose_nav_library),
                         selected = selectedTab == AppScreenTab.Library,
+                        focusId = "top_nav_library",
                         onClick = { onTabSelected(AppScreenTab.Library) },
                         labelFraction = labelFraction,
                         pillHeight = pillHeight,
@@ -591,6 +605,7 @@ internal fun TabletFloatingTopBar(
                     TabletTopPillItem(
                         label = stringResource(Res.string.compose_nav_settings),
                         selected = selectedTab == AppScreenTab.Settings,
+                        focusId = "top_nav_settings",
                         onClick = { onTabSelected(AppScreenTab.Settings) },
                         labelFraction = labelFraction,
                         pillHeight = pillHeight,
@@ -625,6 +640,7 @@ internal fun ContinueWatchingItem.isCloudLibraryContinueWatchingItem(): Boolean 
 private fun TabletTopPillItem(
     label: String,
     selected: Boolean,
+    focusId: String,
     onClick: () -> Unit,
     labelFraction: Float = 1f,
     pillHeight: Dp = 38.dp,
@@ -652,7 +668,17 @@ private fun TabletTopPillItem(
         tonalElevation = if (selected) tokens.elevation.raised else tokens.elevation.flat,
         modifier = Modifier
             .height(pillHeight)
-            .clip(itemShape),
+            .clip(itemShape)
+            .controllerFocusable(
+                id = focusId,
+                zone = ControllerFocusZone.Navigation,
+                groupKey = "top_nav",
+                isDefaultFocus = selected,
+                shape = itemShape,
+                cornerRadius = 16.dp,
+                selectLabel = label,
+                onSelect = onClick,
+            ),
     ) {
         Row(
             modifier = Modifier
@@ -687,46 +713,6 @@ private fun TabletTopPillItem(
                 )
             }
         }
-    }
-}
-
-@Composable
-internal fun AppLoadingContent(
-    modifier: Modifier = Modifier,
-) {
-    val tokens = MaterialTheme.nuvio
-    Box(
-        modifier = modifier,
-        contentAlignment = Alignment.Center,
-    ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            AppBrandWordmark(
-                contentDescription = stringResource(Res.string.app_brand_name),
-                modifier = Modifier
-                    .fillMaxWidth(0.48f)
-                    .height(44.dp),
-            )
-            Spacer(modifier = Modifier.height(tokens.spacing.sectionGap))
-            NuvioLoadingIndicator()
-        }
-    }
-}
-
-@Composable
-internal fun AppLaunchOverlay(
-    profile: NuvioProfile?,
-    modifier: Modifier = Modifier,
-) {
-    Box(
-        modifier = modifier.zIndex(NuvioTokens.Z.dialog),
-    ) {
-        ProfileBackgroundBackdrop(
-            profile = profile,
-            modifier = Modifier.fillMaxSize(),
-        )
-        AppLoadingContent(modifier = Modifier.fillMaxSize())
     }
 }
 
@@ -803,6 +789,14 @@ internal fun DesktopHoverSidebar(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
                         onClick = { onProfileStackVisibleChange(!profileStackVisible) },
+                    )
+                    .controllerFocusable(
+                        id = "sidebar_profile_trigger",
+                        zone = ControllerFocusZone.Navigation,
+                        shape = RoundedCornerShape(12.dp),
+                        cornerRadius = 12.dp,
+                        selectLabel = activeProfileName,
+                        onSelect = { onProfileStackVisibleChange(!profileStackVisible) },
                     ),
                 contentAlignment = Alignment.Center,
             ) {
@@ -835,6 +829,7 @@ internal fun DesktopHoverSidebar(
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 DesktopSidebarItem(
+                    id = "sidebar_home",
                     label = stringResource(Res.string.compose_nav_home),
                     selected = selectedTab == AppScreenTab.Home,
                     expanded = sidebarExpanded,
@@ -848,6 +843,7 @@ internal fun DesktopHoverSidebar(
                     )
                 }
                 DesktopSidebarItem(
+                    id = "sidebar_search",
                     label = stringResource(Res.string.compose_nav_search),
                     selected = selectedTab == AppScreenTab.Search,
                     expanded = sidebarExpanded,
@@ -861,6 +857,7 @@ internal fun DesktopHoverSidebar(
                     )
                 }
                 DesktopSidebarItem(
+                    id = "sidebar_library",
                     label = stringResource(Res.string.compose_nav_library),
                     selected = selectedTab == AppScreenTab.Library,
                     expanded = sidebarExpanded,
@@ -874,6 +871,7 @@ internal fun DesktopHoverSidebar(
                     )
                 }
                 DesktopSidebarItem(
+                    id = "sidebar_calendar",
                     label = stringResource(Res.string.compose_nav_calendar),
                     selected = selectedTab == AppScreenTab.Calendar,
                     expanded = sidebarExpanded,
@@ -887,6 +885,7 @@ internal fun DesktopHoverSidebar(
                     )
                 }
                 DesktopSidebarItem(
+                    id = "sidebar_settings",
                     label = stringResource(Res.string.compose_settings_page_root),
                     selected = selectedTab == AppScreenTab.Settings,
                     expanded = sidebarExpanded,
@@ -966,6 +965,7 @@ private fun DesktopSidebarProfileTrigger(
 
 @Composable
 private fun DesktopSidebarItem(
+    id: String,
     label: String,
     selected: Boolean,
     expanded: Boolean,
@@ -981,6 +981,16 @@ private fun DesktopSidebarItem(
         modifier = Modifier
             .fillMaxWidth()
             .height(DesktopSidebarItemHeight)
+            .controllerFocusable(
+                id = id,
+                zone = ControllerFocusZone.Navigation,
+                isDefaultFocus = selected,
+                shape = RoundedCornerShape(16.dp),
+                cornerRadius = 16.dp,
+                scaleOnFocus = 1.03f,
+                selectLabel = label,
+                onSelect = onClick,
+            )
             .padding(horizontal = 6.dp, vertical = 4.dp),
         color = Color.Transparent,
         shape = RoundedCornerShape(16.dp),

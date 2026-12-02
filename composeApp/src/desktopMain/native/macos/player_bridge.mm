@@ -1,4 +1,5 @@
 #import <Cocoa/Cocoa.h>
+#import <IOKit/IOKitLib.h>
 #import <IOKit/hidsystem/ev_keymap.h>
 #import <MediaPlayer/MediaPlayer.h>
 #define GL_SILENCE_DEPRECATION
@@ -15,6 +16,7 @@
 #include <atomic>
 #include <clocale>
 #include <cmath>
+#include <dlfcn.h>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -51,11 +53,11 @@ static constexpr double kMaxVolumePercent = 200.0;
 
 @interface PlayerMetalView : NSView
 - (double)edrMax;
-- (double)edrHeadroom;
+- (double)hdrTargetPeakNits;
 - (CGSize)drawableSize;
 - (void)updateMetalLayerLayout;
 - (void)refreshMetalLayerEdrState;
-- (void)configureExtendedDynamicRange:(BOOL)enabled;
+- (void)configureExtendedDynamicRange:(BOOL)enabled primaries:(NSString *)primaries targetPeakNits:(double)targetPeakNits;
 - (BOOL)createMpvRenderContext:(mpv_handle *)mpv error:(NSString **)error;
 - (void)destroyMpvRenderContext;
 - (void)scheduleRenderUpdate;
@@ -166,10 +168,12 @@ static constexpr double kMaxVolumePercent = 200.0;
                                   subPos:(int)subPos
                                useLibass:(BOOL)useLibass
                                 stripSdh:(BOOL)stripSdh;
+- (void)syncSubtitleTrackOverride;
 - (void)applySubtitleAppearanceWithFont:(NSString *)font
                               fontsDir:(NSString *)fontsDir
                            shadowColor:(NSString *)shadowColor
-                          shadowOffset:(double)shadowOffset;
+                          shadowOffset:(double)shadowOffset
+                            shadowBlur:(double)shadowBlur;
 - (void)handleScriptMessage:(NSDictionary *)message;
 - (void)startMpvEventDrain;
 - (void)applyVolumeSplit:(double)percent;
@@ -212,6 +216,8 @@ static constexpr double kMaxVolumePercent = 200.0;
 - (NSEvent *)handleMediaKeyEvent:(NSEvent *)event;
 @end
 
+typedef CFDictionaryRef (*CoreDisplayCreateInfoDictionaryFn)(CGDirectDisplayID displayId);
+
 static void setBoolWithSelector(id target, NSString *selectorName, BOOL value) {
     SEL selector = NSSelectorFromString(selectorName);
     if (!target || !selector || ![target respondsToSelector:selector]) {
@@ -243,6 +249,34 @@ static BOOL setLayerColorSpace(CALayer *layer, CGColorSpaceRef colorSpace) {
     return YES;
 }
 
+static BOOL setLayerEdrMetadata(CALayer *layer, double minNits, double maxNits, double opticalOutputScale) {
+    if (!layer || maxNits <= 0.0) {
+        return NO;
+    }
+
+    Class edrMetadataClass = NSClassFromString(@"CAEDRMetadata");
+    SEL selector = NSSelectorFromString(@"HDR10MetadataWithMinLuminance:maxLuminance:opticalOutputScale:");
+    if (!edrMetadataClass || ![edrMetadataClass respondsToSelector:selector]) {
+        return NO;
+    }
+
+    typedef id (*Factory)(id, SEL, float, float, float);
+    Factory factory = (Factory)[edrMetadataClass methodForSelector:selector];
+    id metadata = factory(edrMetadataClass, selector, (float)minNits, (float)maxNits, (float)opticalOutputScale);
+    if (!metadata) {
+        return NO;
+    }
+
+    SEL setterSelector = NSSelectorFromString(@"setEDRMetadata:");
+    if (![layer respondsToSelector:setterSelector]) {
+        return NO;
+    }
+    typedef void (*Setter)(id, SEL, id);
+    Setter setter = (Setter)[layer methodForSelector:setterSelector];
+    setter(layer, setterSelector, metadata);
+    return YES;
+}
+
 static void clearLayerEdrMetadata(CALayer *layer) {
     SEL selector = NSSelectorFromString(@"setEDRMetadata:");
     if (!layer || ![layer respondsToSelector:selector]) {
@@ -253,21 +287,12 @@ static void clearLayerEdrMetadata(CALayer *layer) {
     setter(layer, selector, nil);
 }
 
-// HDR is rendered by mpv as extended-linear Display P3 (1.0 = SDR white), already
-// tone-mapped to the screen's current EDR headroom. Handing PQ to CoreAnimation
-// instead lets the OS tone-map it, which crushes the image when the headroom is
-// ~1.0x (SDR panels such as MacBook Air near max brightness).
-static void applyExtendedRangeLayerState(CALayer *layer, BOOL enabled, double potentialHeadroom) {
-    clearLayerEdrMetadata(layer);
-    if (@available(macOS 15.0, *)) {
-        layer.toneMapMode = enabled ? CAToneMapModeNever : CAToneMapModeAutomatic;
-    }
-#if defined(__MAC_26_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_26_0
-    if (@available(macOS 26.0, *)) {
-        layer.preferredDynamicRange = enabled ? CADynamicRangeHigh : CADynamicRangeStandard;
-        layer.contentsHeadroom = enabled ? fmax(potentialHeadroom, 1.0) : 0.0;
-    }
-#endif
+static CGColorSpaceRef copyPqColorSpaceForPrimaries(NSString *primaries) {
+    NSString *normalized = [[primaries ?: @"" lowercaseString] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    CFStringRef name = [normalized isEqualToString:@"display-p3"]
+        ? kCGColorSpaceDisplayP3_PQ
+        : kCGColorSpaceITUR_2100_PQ;
+    return CGColorSpaceCreateWithName(name);
 }
 
 static NSString *diagnosticSize(CGSize size) {
@@ -284,6 +309,11 @@ static NSString *diagnosticRect(NSRect rect) {
     ];
 }
 
+static CGDirectDisplayID displayIdForScreen(NSScreen *screen) {
+    NSNumber *screenNumber = screen.deviceDescription[@"NSScreenNumber"];
+    return screenNumber ? (CGDirectDisplayID)screenNumber.unsignedIntValue : CGMainDisplayID();
+}
+
 static double edrMaxForScreen(NSScreen *screen) {
     NSScreen *targetScreen = screen ?: NSScreen.mainScreen;
     double maxValue = doubleWithSelector(
@@ -297,23 +327,161 @@ static double edrMaxForScreen(NSScreen *screen) {
     return maxValue;
 }
 
-static double edrHeadroomForScreen(NSScreen *screen) {
-    double headroom = doubleWithSelector(
-        screen ?: NSScreen.mainScreen,
-        @"maximumExtendedDynamicRangeColorComponentValue",
-        1.0
-    );
-    if (!std::isfinite(headroom) || headroom < 1.0) {
-        return 1.0;
+static CoreDisplayCreateInfoDictionaryFn coreDisplayInfoDictionaryFn(void) {
+    static BOOL didLookup = NO;
+    static CoreDisplayCreateInfoDictionaryFn fn = nullptr;
+    if (!didLookup) {
+        didLookup = YES;
+        void *handle = dlopen(
+            "/System/Library/Frameworks/CoreDisplay.framework/CoreDisplay",
+            RTLD_LAZY | RTLD_LOCAL
+        );
+        fn = (CoreDisplayCreateInfoDictionaryFn)dlsym(
+            handle ?: RTLD_DEFAULT,
+            "CoreDisplay_DisplayCreateInfoDictionary"
+        );
     }
-    return headroom;
+    return fn;
 }
 
-// mpv's linear output maps 1.0 to SDR reference white.
-static constexpr double kSdrReferenceWhiteNits = 203.0;
+static double doubleFromCoreDisplayValue(CFTypeRef value) {
+    if (!value) {
+        return 0.0;
+    }
+    CFTypeID typeId = CFGetTypeID(value);
+    if (typeId == CFNumberGetTypeID()) {
+        double result = 0.0;
+        if (CFNumberGetValue((CFNumberRef)value, kCFNumberDoubleType, &result)) {
+            return result;
+        }
+        return 0.0;
+    }
+    if (typeId == CFDictionaryGetTypeID()) {
+        CFDictionaryRef dictionary = (CFDictionaryRef)value;
+        double directPeak = doubleFromCoreDisplayValue(
+            CFDictionaryGetValue(dictionary, CFSTR("NonReferencePeakHDRLuminance"))
+        );
+        if (directPeak > 0.0) {
+            return directPeak;
+        }
+        return doubleFromCoreDisplayValue(
+            CFDictionaryGetValue(dictionary, CFSTR("DisplayBacklight"))
+        );
+    }
+    return 0.0;
+}
 
-static double hdrTargetPeakNitsForHeadroom(double headroom) {
-    return fmax(headroom, 1.0) * kSdrReferenceWhiteNits;
+static double coreDisplayPeakNitsForScreen(NSScreen *screen) {
+    CoreDisplayCreateInfoDictionaryFn fn = coreDisplayInfoDictionaryFn();
+    if (!fn) {
+        return 0.0;
+    }
+    CFDictionaryRef info = fn(displayIdForScreen(screen ?: NSScreen.mainScreen));
+    if (!info) {
+        return 0.0;
+    }
+    double peak = doubleFromCoreDisplayValue(info);
+    CFRelease(info);
+    if (!std::isfinite(peak) || peak < 100.0 || peak > 10000.0) {
+        return 0.0;
+    }
+    return peak;
+}
+
+static double fixedPointNitsFromRegistryValue(CFTypeRef value) {
+    if (!value || CFGetTypeID(value) != CFNumberGetTypeID()) {
+        return 0.0;
+    }
+    double raw = 0.0;
+    if (!CFNumberGetValue((CFNumberRef)value, kCFNumberDoubleType, &raw) || raw <= 0.0) {
+        return 0.0;
+    }
+    double nits = raw / 65536.0;
+    if (!std::isfinite(nits) || nits < 100.0 || nits > 10000.0) {
+        return 0.0;
+    }
+    return nits;
+}
+
+static double ioRegistryPeakNits(void) {
+    CFMutableDictionaryRef matching = IOServiceMatching("IOMobileFramebufferShim");
+    if (!matching) {
+        return 0.0;
+    }
+
+    io_iterator_t iterator = IO_OBJECT_NULL;
+    kern_return_t result = IOServiceGetMatchingServices(MACH_PORT_NULL, matching, &iterator);
+    if (result != KERN_SUCCESS || iterator == IO_OBJECT_NULL) {
+        return 0.0;
+    }
+
+    double peak = 0.0;
+    io_object_t service = IO_OBJECT_NULL;
+    while ((service = IOIteratorNext(iterator)) != IO_OBJECT_NULL) {
+        CFTypeRef indicatorCap = IORegistryEntryCreateCFProperty(
+            service,
+            CFSTR("IOMFBIndicatorNitsCap"),
+            kCFAllocatorDefault,
+            0
+        );
+        peak = fmax(peak, fixedPointNitsFromRegistryValue(indicatorCap));
+        if (indicatorCap) {
+            CFRelease(indicatorCap);
+        }
+
+        CFTypeRef rtplcCap = IORegistryEntryCreateCFProperty(
+            service,
+            CFSTR("RTPLCBLNitsCap"),
+            kCFAllocatorDefault,
+            0
+        );
+        peak = fmax(peak, fixedPointNitsFromRegistryValue(rtplcCap));
+        if (rtplcCap) {
+            CFRelease(rtplcCap);
+        }
+
+        CFTypeRef backlightCap = IORegistryEntryCreateCFProperty(
+            service,
+            CFSTR("BLNitsCap"),
+            kCFAllocatorDefault,
+            0
+        );
+        peak = fmax(peak, fixedPointNitsFromRegistryValue(backlightCap));
+        if (backlightCap) {
+            CFRelease(backlightCap);
+        }
+
+        IOObjectRelease(service);
+    }
+    IOObjectRelease(iterator);
+    return peak;
+}
+
+static double hdrTargetPeakNitsForScreen(NSScreen *screen) {
+    double coreDisplayPeak = coreDisplayPeakNitsForScreen(screen);
+    if (coreDisplayPeak > 0.0) {
+        return coreDisplayPeak;
+    }
+    double registryPeak = ioRegistryPeakNits();
+    if (registryPeak > 0.0) {
+        return registryPeak;
+    }
+    double edrMax = edrMaxForScreen(screen);
+    if (edrMax > 1.0) {
+        return fmin(fmax(edrMax * 100.0, 100.0), 10000.0);
+    }
+    return 100.0;
+}
+
+static double hdrMetadataMaxNits(void) {
+    return 1000.0;
+}
+
+static double normalizedHdrMetadataMaxNits(double targetPeakNits) {
+    if (std::isfinite(targetPeakNits) && targetPeakNits >= 100.0 && targetPeakNits <= 10000.0) {
+        return targetPeakNits;
+    }
+    return hdrMetadataMaxNits();
 }
 
 static CGLPixelFormatObj createPlayerOpenGLPixelFormat(GLint *bufferDepth) {
@@ -549,7 +717,7 @@ static void *mpvOpenGLGetProcAddress(void *ctx, const char *name) {
         (int)framebuffer,
         (int)drawableSize.width,
         (int)drawableSize.height,
-        _bufferDepth > 8 ? GL_RGBA16F : 0
+        0
     };
     int flipY = 1;
     int depth = (int)_bufferDepth;
@@ -644,7 +812,9 @@ static void mpvRenderUpdateCallback(void *callbackContext) {
     BOOL _hasConfiguredEdr;
     BOOL _edrEnabled;
     BOOL _fullscreenTransitionActive;
+    NSString *_edrPrimaries;
     NSString *_lastAppliedEdrLayerKey;
+    double _edrMetadataMaxNits;
 }
 
 - (instancetype)initWithFrame:(NSRect)frameRect {
@@ -746,7 +916,12 @@ static void mpvRenderUpdateCallback(void *callbackContext) {
     if (!_hasConfiguredEdr || !_openGLLayer) {
         return;
     }
-    NSString *stateKey = _edrEnabled ? @"hdr" : @"sdr";
+    NSString *stateKey = [NSString stringWithFormat:
+        @"%@:%@:%0.0f",
+        _edrEnabled ? @"hdr" : @"sdr",
+        _edrPrimaries ?: @"auto",
+        normalizedHdrMetadataMaxNits(_edrMetadataMaxNits)
+    ];
     if (_lastAppliedEdrLayerKey && [_lastAppliedEdrLayerKey isEqualToString:stateKey]) {
         return;
     }
@@ -756,22 +931,28 @@ static void mpvRenderUpdateCallback(void *callbackContext) {
     setBoolWithSelector(self.window.contentView, @"setWantsExtendedDynamicRangeContent:", YES);
     setBoolWithSelector(_openGLLayer, @"setWantsExtendedDynamicRangeContent:", YES);
 
-    CGColorSpaceRef colorSpace = CGColorSpaceCreateWithName(
-        _edrEnabled ? kCGColorSpaceExtendedLinearDisplayP3 : kCGColorSpaceSRGB
-    );
+    CGColorSpaceRef colorSpace = _edrEnabled
+        ? copyPqColorSpaceForPrimaries(_edrPrimaries)
+        : CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     if (colorSpace) {
         setLayerColorSpace(_openGLLayer, colorSpace);
         CGColorSpaceRelease(colorSpace);
     }
 
-    applyExtendedRangeLayerState(_openGLLayer, _edrEnabled, [self edrMax]);
+    if (_edrEnabled) {
+        setLayerEdrMetadata(_openGLLayer, 0.0, normalizedHdrMetadataMaxNits(_edrMetadataMaxNits), 1.0);
+    } else {
+        clearLayerEdrMetadata(_openGLLayer);
+    }
     _lastAppliedEdrLayerKey = [stateKey copy];
     [_openGLLayer requestRender];
 }
 
-- (void)configureExtendedDynamicRange:(BOOL)enabled {
+- (void)configureExtendedDynamicRange:(BOOL)enabled primaries:(NSString *)primaries targetPeakNits:(double)targetPeakNits {
     _hasConfiguredEdr = YES;
     _edrEnabled = enabled;
+    _edrPrimaries = [primaries copy];
+    _edrMetadataMaxNits = enabled ? normalizedHdrMetadataMaxNits(targetPeakNits) : hdrMetadataMaxNits();
     _lastAppliedEdrLayerKey = nil;
 
     setBoolWithSelector(self, @"setWantsExtendedDynamicRangeContent:", YES);
@@ -779,16 +960,27 @@ static void mpvRenderUpdateCallback(void *callbackContext) {
     setBoolWithSelector(self.window.contentView, @"setWantsExtendedDynamicRangeContent:", YES);
     setBoolWithSelector(_openGLLayer, @"setWantsExtendedDynamicRangeContent:", YES);
 
-    CGColorSpaceRef colorSpace = CGColorSpaceCreateWithName(
-        enabled ? kCGColorSpaceExtendedLinearDisplayP3 : kCGColorSpaceSRGB
-    );
+    CGColorSpaceRef colorSpace = enabled
+        ? copyPqColorSpaceForPrimaries(primaries)
+        : CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     if (colorSpace) {
         setLayerColorSpace(_openGLLayer, colorSpace);
+    }
+    if (colorSpace) {
         CGColorSpaceRelease(colorSpace);
     }
 
-    applyExtendedRangeLayerState(_openGLLayer, enabled, [self edrMax]);
-    _lastAppliedEdrLayerKey = enabled ? @"hdr" : @"sdr";
+    if (enabled) {
+        setLayerEdrMetadata(_openGLLayer, 0.0, _edrMetadataMaxNits, 1.0);
+    } else {
+        clearLayerEdrMetadata(_openGLLayer);
+    }
+    _lastAppliedEdrLayerKey = [[NSString stringWithFormat:
+        @"%@:%@:%0.0f",
+        enabled ? @"hdr" : @"sdr",
+        primaries ?: @"auto",
+        _edrMetadataMaxNits
+    ] copy];
     [_openGLLayer requestRender];
 }
 
@@ -853,8 +1045,8 @@ static void mpvRenderUpdateCallback(void *callbackContext) {
     return edrMaxForScreen(self.window.screen ?: NSScreen.mainScreen);
 }
 
-- (double)edrHeadroom {
-    return edrHeadroomForScreen(self.window.screen ?: NSScreen.mainScreen);
+- (double)hdrTargetPeakNits {
+    return hdrTargetPeakNitsForScreen(self.window.screen ?: NSScreen.mainScreen);
 }
 
 - (CGSize)drawableSize {
@@ -930,10 +1122,6 @@ static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *va
     jobject _eventSink;
     jmethodID _eventMethod;
     NSString *_lastConfiguredHdrKey;
-    // HDR output tracks the screen's EDR headroom, which follows the backlight.
-    NSTimer *_edrHeadroomTimer;
-    BOOL _hdrOutputActive;
-    double _appliedEdrHeadroom;
     NSString *_lastResizeRefreshKey;
     dispatch_queue_t _mpvEventQueue;
     // Drains mpv's event queue (property observations, async replies, log lines).
@@ -965,6 +1153,7 @@ static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *va
     std::atomic_bool _cachedPaused;
     std::atomic_bool _cachedLoading;
     std::atomic_bool _cachedEnded;
+    std::mutex _subtitleStyleMutex;
     BOOL _hasAppliedSubtitleStyle;
     BOOL _appliedSubtitleUseLibass;
     NSString *_appliedSubtitleTextColor;
@@ -973,7 +1162,11 @@ static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *va
     double _appliedSubtitleOutlineSize;
     BOOL _appliedSubtitleBold;
     double _appliedSubtitleFontSize;
+    int64_t _appliedSubtitleRawPosition;
     int64_t _appliedSubtitlePosition;
+    double _appliedSubtitleScale;
+    NSString *_appliedSubtitleAssOverride;
+    NSString *_appliedSubtitleAssStyleOverride;
     BOOL _appliedSubtitleStripSdh;
 }
 
@@ -1090,11 +1283,6 @@ static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *va
                                            selector:@selector(syncControls)
                                            userInfo:nil
                                             repeats:YES];
-    _edrHeadroomTimer = [NSTimer scheduledTimerWithTimeInterval:0.1
-                                                         target:self
-                                                       selector:@selector(trackEdrHeadroom)
-                                                       userInfo:nil
-                                                        repeats:YES];
     return self;
 }
 
@@ -1559,6 +1747,7 @@ static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *va
     setMpvOptionString(_mpv, "input-default-bindings", "yes");
     setMpvOptionString(_mpv, "input-vo-keyboard", "no");
     setMpvOptionString(_mpv, "keep-open", "yes");
+    setMpvOptionString(_mpv, "sub-ass-override", "no");
     setMpvOptionString(_mpv, "volume-max", "200");
     setMpvOptionString(_mpv, "vo", "libmpv");
     setMpvOptionString(_mpv, "ao", "avfoundation,coreaudio,");
@@ -1586,7 +1775,6 @@ static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *va
         "stream-lavf-o",
         "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=%23%408,429,500,502,503,504,reconnect_delay_max=15"
     );
-    setMpvOptionString(_mpv, "hr-seek", "no");
 
     if (headerLines.count > 0) {
         NSMutableArray *escaped = [NSMutableArray arrayWithCapacity:headerLines.count];
@@ -1706,28 +1894,6 @@ static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *va
     });
 }
 
-- (void)trackEdrHeadroom {
-    if (!_hdrOutputActive || !_mpv || !_videoView) {
-        return;
-    }
-    double headroom = [_videoView edrHeadroom];
-    if (fabs(headroom - _appliedEdrHeadroom) < 0.02) {
-        return;
-    }
-    _appliedEdrHeadroom = headroom;
-    NSString *targetPeak = [NSString stringWithFormat:@"%.0f", hdrTargetPeakNitsForHeadroom(headroom)];
-    mpv_handle *mpv = _mpv;
-    dispatch_queue_t queue = _mpvEventQueue;
-    if (queue) {
-        dispatch_async(queue, ^{
-            if (self->_mpv != mpv) {
-                return;
-            }
-            mpv_set_property_string(mpv, "target-peak", targetPeak.UTF8String);
-        });
-    }
-}
-
 - (void)configureHdrForCurrentScreenIfNeeded {
     [self configureHdrForCurrentScreenWithReason:@"legacy" force:NO];
 }
@@ -1747,30 +1913,31 @@ static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *va
         || [gamma containsString:@"st2084"];
     BOOL isHlg = [gamma containsString:@"hlg"];
     double edrMax = [_videoView edrMax];
+    double screenPeak = [_videoView hdrTargetPeakNits];
     BOOL hdrDetected = (isPq || isHlg) && edrMax > 1.0;
-    NSString *targetPrimaries = hdrDetected ? @"display-p3" : @"auto";
+    NSString *targetPrimaries = hdrDetected && primaries.length > 0 ? primaries : @"auto";
     NSString *stateKey = [NSString stringWithFormat:
-        @"%@:%@:%0.2f",
-        hdrDetected ? @"extended-linear-edr" : @"sdr",
+        @"%@:%@:%@:%0.2f:%0.0f",
+        hdrDetected ? @"native-opengl-edr" : @"sdr",
         gamma ?: @"",
-        edrMax
+        targetPrimaries,
+        edrMax,
+        screenPeak
     ];
     if (!force && _lastConfiguredHdrKey && [_lastConfiguredHdrKey isEqualToString:stateKey]) {
         return;
     }
     _lastConfiguredHdrKey = stateKey;
 
-    [_videoView configureExtendedDynamicRange:hdrDetected];
-    _hdrOutputActive = hdrDetected;
-    _appliedEdrHeadroom = [_videoView edrHeadroom];
-    NSString *targetTransfer = hdrDetected ? @"linear" : @"auto";
-    NSString *targetPeak = hdrDetected
-        ? [NSString stringWithFormat:@"%.0f", hdrTargetPeakNitsForHeadroom(_appliedEdrHeadroom)]
-        : @"auto";
-    [self setStringProperty:"target-colorspace-hint" value:hdrDetected ? @"no" : @"yes"];
+    double targetPeakNits = normalizedHdrMetadataMaxNits(screenPeak);
+    [_videoView configureExtendedDynamicRange:hdrDetected primaries:targetPrimaries targetPeakNits:targetPeakNits];
+    NSString *targetTransfer = hdrDetected ? @"pq" : @"auto";
+    NSString *toneMapping = hdrDetected ? @"" : @"auto";
+    NSString *targetPeak = hdrDetected ? [NSString stringWithFormat:@"%.0f", targetPeakNits] : @"auto";
+    [self setStringProperty:"target-colorspace-hint" value:@"yes"];
     [self setStringProperty:"target-colorspace-hint-mode" value:hdrDetected ? @"source" : @"target"];
     [self setStringProperty:"target-colorspace-hint-strict" value:@"no"];
-    [self setStringProperty:"tone-mapping" value:@"auto"];
+    [self setStringProperty:"tone-mapping" value:toneMapping];
     [self setStringProperty:"hdr-compute-peak" value:@"no"];
     [self setStringProperty:"target-prim" value:targetPrimaries];
     [self setStringProperty:"target-trc" value:targetTransfer];
@@ -1792,27 +1959,28 @@ static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *va
         || [normalizedGamma containsString:@"st2084"];
     BOOL isHlg = [normalizedGamma containsString:@"hlg"];
     double edrMax = [_videoView edrMax];
+    double screenPeak = [_videoView hdrTargetPeakNits];
     BOOL hdrDetected = (isPq || isHlg) && edrMax > 1.0;
-    NSString *targetPrimaries = hdrDetected ? @"display-p3" : @"auto";
+    NSString *targetPrimaries = hdrDetected && normalizedPrimaries.length > 0 ? normalizedPrimaries : @"auto";
     NSString *stateKey = [NSString stringWithFormat:
-        @"%@:%@:%0.2f",
-        hdrDetected ? @"extended-linear-edr" : @"sdr",
+        @"%@:%@:%@:%0.2f:%0.0f",
+        hdrDetected ? @"native-opengl-edr" : @"sdr",
         normalizedGamma ?: @"",
-        edrMax
+        targetPrimaries,
+        edrMax,
+        screenPeak
     ];
     if (!force && _lastConfiguredHdrKey && [_lastConfiguredHdrKey isEqualToString:stateKey]) {
         return;
     }
     _lastConfiguredHdrKey = stateKey;
 
-    [_videoView configureExtendedDynamicRange:hdrDetected];
-    _hdrOutputActive = hdrDetected;
-    _appliedEdrHeadroom = [_videoView edrHeadroom];
+    double targetPeakNits = normalizedHdrMetadataMaxNits(screenPeak);
+    [_videoView configureExtendedDynamicRange:hdrDetected primaries:targetPrimaries targetPeakNits:targetPeakNits];
 
-    NSString *targetTransfer = hdrDetected ? @"linear" : @"auto";
-    NSString *targetPeak = hdrDetected
-        ? [NSString stringWithFormat:@"%.0f", hdrTargetPeakNitsForHeadroom(_appliedEdrHeadroom)]
-        : @"auto";
+    NSString *targetTransfer = hdrDetected ? @"pq" : @"auto";
+    NSString *toneMapping = hdrDetected ? @"" : @"auto";
+    NSString *targetPeak = hdrDetected ? [NSString stringWithFormat:@"%.0f", targetPeakNits] : @"auto";
     mpv_handle *mpv = _mpv;
     dispatch_queue_t queue = _mpvEventQueue;
     if (queue) {
@@ -1820,10 +1988,10 @@ static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *va
             if (self->_mpv != mpv) {
                 return;
             }
-            mpv_set_property_string(mpv, "target-colorspace-hint", hdrDetected ? "no" : "yes");
+            mpv_set_property_string(mpv, "target-colorspace-hint", "yes");
             mpv_set_property_string(mpv, "target-colorspace-hint-mode", hdrDetected ? "source" : "target");
             mpv_set_property_string(mpv, "target-colorspace-hint-strict", "no");
-            mpv_set_property_string(mpv, "tone-mapping", "auto");
+            mpv_set_property_string(mpv, "tone-mapping", toneMapping.UTF8String);
             mpv_set_property_string(mpv, "hdr-compute-peak", "no");
             mpv_set_property_string(mpv, "target-prim", targetPrimaries.UTF8String);
             mpv_set_property_string(mpv, "target-trc", targetTransfer.UTF8String);
@@ -1923,8 +2091,6 @@ static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *va
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     [_timer invalidate];
     _timer = nil;
-    [_edrHeadroomTimer invalidate];
-    _edrHeadroomTimer = nil;
     [_resizeSettleTimer invalidate];
     _resizeSettleTimer = nil;
     [_fullscreenTransitionTimer invalidate];
@@ -1991,7 +2157,7 @@ static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *va
 - (void)seekToMilliseconds:(long long)positionMs {
     if (!_mpv) return;
     std::string seconds = std::to_string((double)positionMs / 1000.0);
-    const char *command[] = {"seek", seconds.c_str(), "absolute+keyframes", NULL};
+    const char *command[] = {"seek", seconds.c_str(), "absolute+exact", NULL};
     mpv_command(_mpv, command);
     [self storeCachedPosition:(double)positionMs / 1000.0 at:CACurrentMediaTime()];
 }
@@ -1999,7 +2165,7 @@ static void setMpvOptionString(mpv_handle *mpv, const char *name, const char *va
 - (void)seekByMilliseconds:(long long)offsetMs {
     if (!_mpv) return;
     std::string seconds = std::to_string((double)offsetMs / 1000.0);
-    const char *command[] = {"seek", seconds.c_str(), "relative+keyframes", NULL};
+    const char *command[] = {"seek", seconds.c_str(), "relative+exact", NULL};
     mpv_command(_mpv, command);
     [self storeCachedPosition:[self estimatedPositionSeconds] + ((double)offsetMs / 1000.0) at:CACurrentMediaTime()];
 }
@@ -2030,6 +2196,7 @@ static void nuvioMpvWakeup(void *ctx) {
     if (!mpv) return;
     _mpvDrainStopped.store(false);
     mpv_observe_property(mpv, 2, "current-ao", MPV_FORMAT_STRING);
+    mpv_observe_property(mpv, 3, "current-tracks/sub/codec", MPV_FORMAT_STRING);
     mpv_set_wakeup_callback(mpv, nuvioMpvWakeup, (__bridge void *)self);
 }
 
@@ -2050,6 +2217,13 @@ static void nuvioMpvWakeup(void *ctx) {
         mpv_event *event = mpv_wait_event(mpv, 0);
         if (!event || event->event_id == MPV_EVENT_NONE) break;
         switch (event->event_id) {
+            case MPV_EVENT_END_FILE: {
+                const auto *end = static_cast<const mpv_event_end_file *>(event->data);
+                if (end && end->reason == MPV_END_FILE_REASON_ERROR) {
+                    [self sendPlayerEvent:@"mpvEndFileError" value:end->error];
+                }
+                break;
+            }
             case MPV_EVENT_PROPERTY_CHANGE: {
                 mpv_event_property *prop = (mpv_event_property *)event->data;
                 if (event->reply_userdata == 2 && prop && prop->format == MPV_FORMAT_STRING) {
@@ -2063,6 +2237,8 @@ static void nuvioMpvWakeup(void *ctx) {
                         // old softvol drained out of the renderer's queue).
                         [self applyVolumeSplit:_requestedVolumePercent.load()];
                     }
+                } else if (event->reply_userdata == 3) {
+                    [self syncSubtitleTrackOverride];
                 }
                 break;
             }
@@ -2366,12 +2542,14 @@ static void nuvioMpvWakeup(void *ctx) {
 - (void)applySubtitleAppearanceWithFont:(NSString *)font
                               fontsDir:(NSString *)fontsDir
                            shadowColor:(NSString *)shadowColor
-                          shadowOffset:(double)shadowOffset {
+                          shadowOffset:(double)shadowOffset
+                            shadowBlur:(double)shadowBlur {
     if (!_mpv) return;
     if (fontsDir.length > 0) [self setStringProperty:"sub-fonts-dir" value:fontsDir];
     [self setStringProperty:"sub-font" value:font];
     [self setStringProperty:"sub-shadow-color" value:shadowColor];
     mpv_set_property(_mpv, "sub-shadow-offset", MPV_FORMAT_DOUBLE, &shadowOffset);
+    mpv_set_property(_mpv, "sub-blur", MPV_FORMAT_DOUBLE, &shadowBlur);
 }
 
 - (void)applySubtitleStyleWithTextColor:(NSString *)textColor
@@ -2384,57 +2562,54 @@ static void nuvioMpvWakeup(void *ctx) {
                                useLibass:(BOOL)useLibass
                                 stripSdh:(BOOL)stripSdh {
     if (!_mpv) return;
-    double size = MAX(18.0, MIN(96.0, fontSize));
-    double scale = 1.0;
+    std::lock_guard<std::mutex> styleLock(_subtitleStyleMutex);
+    double size = MAX(18.0, MIN(120.0, fontSize));
     int64_t position = MAX(0, MIN(150, subPos));
     double outline = MAX(0.0, MIN(8.0, outlineSize));
     NSString *resolvedTextColor = textColor ?: @"#FFFFFFFF";
     NSString *resolvedBackgroundColor = backgroundColor ?: @"#00000000";
     NSString *resolvedOutlineColor = outlineColor ?: @"#FF000000";
 
-    BOOL modeChanged = !_hasAppliedSubtitleStyle || _appliedSubtitleUseLibass != useLibass;
-    BOOL sizeChanged = !_hasAppliedSubtitleStyle || _appliedSubtitleFontSize != size;
-    BOOL positionChanged = !_hasAppliedSubtitleStyle || _appliedSubtitlePosition != position;
-    BOOL boldChanged = !_hasAppliedSubtitleStyle || _appliedSubtitleBold != bold;
-    BOOL textColorChanged = !_hasAppliedSubtitleStyle || ![_appliedSubtitleTextColor isEqualToString:resolvedTextColor];
+    BOOL firstApply = !_hasAppliedSubtitleStyle;
+    BOOL modeChanged = firstApply || _appliedSubtitleUseLibass != useLibass;
+    BOOL sizeChanged = firstApply || _appliedSubtitleFontSize != size;
+    BOOL boldChanged = firstApply || _appliedSubtitleBold != bold;
+    BOOL textColorChanged = firstApply || ![_appliedSubtitleTextColor isEqualToString:resolvedTextColor];
     BOOL backgroundColorChanged =
-        !_hasAppliedSubtitleStyle || ![_appliedSubtitleBackgroundColor isEqualToString:resolvedBackgroundColor];
+        firstApply || ![_appliedSubtitleBackgroundColor isEqualToString:resolvedBackgroundColor];
     BOOL outlineColorChanged =
-        !_hasAppliedSubtitleStyle || ![_appliedSubtitleOutlineColor isEqualToString:resolvedOutlineColor];
-    BOOL outlineSizeChanged = !_hasAppliedSubtitleStyle || _appliedSubtitleOutlineSize != outline;
-    BOOL stripSdhChanged = !_hasAppliedSubtitleStyle || _appliedSubtitleStripSdh != stripSdh;
+        firstApply || ![_appliedSubtitleOutlineColor isEqualToString:resolvedOutlineColor];
+    BOOL outlineSizeChanged = firstApply || _appliedSubtitleOutlineSize != outline;
+    BOOL stripSdhChanged = firstApply || _appliedSubtitleStripSdh != stripSdh;
 
-    if (modeChanged) {
-        [self setStringProperty:"sub-ass-override" value:@"scale"];
-    }
-    if (modeChanged) {
-        const char *styleOverridesCommand[] = {"change-list", "sub-ass-style-overrides", "clr", "", NULL};
-        mpv_command(_mpv, styleOverridesCommand);
-    }
-    if (modeChanged || sizeChanged) {
-        mpv_set_property(_mpv, "sub-scale", MPV_FORMAT_DOUBLE, &scale);
+    _appliedSubtitleUseLibass = useLibass;
+    _appliedSubtitleBold = bold;
+    _appliedSubtitleFontSize = size;
+    _appliedSubtitleRawPosition = position;
+    _hasAppliedSubtitleStyle = YES;
+
+    BOOL assModeChanged = [self syncSubtitleTrackOverrideLocked:firstApply];
+
+    if (firstApply || sizeChanged || assModeChanged) {
         mpv_set_property(_mpv, "sub-font-size", MPV_FORMAT_DOUBLE, &size);
-    }
-    if (modeChanged || positionChanged) {
-        mpv_set_property(_mpv, "sub-pos", MPV_FORMAT_INT64, &position);
     }
 
     {
-        if (modeChanged || textColorChanged) {
+        if (modeChanged || assModeChanged || textColorChanged) {
             [self setStringProperty:"sub-color" value:resolvedTextColor];
         }
-        if (modeChanged || backgroundColorChanged) {
+        if (modeChanged || assModeChanged || backgroundColorChanged) {
             [self setStringProperty:"sub-back-color" value:resolvedBackgroundColor];
             [self setStringProperty:"sub-border-style"
                               value:[resolvedBackgroundColor hasPrefix:@"#00"] ? @"outline-and-shadow" : @"background-box"];
         }
-        if (modeChanged || outlineColorChanged) {
+        if (modeChanged || assModeChanged || outlineColorChanged) {
             [self setStringProperty:"sub-outline-color" value:resolvedOutlineColor];
         }
-        if (modeChanged || boldChanged) {
+        if (modeChanged || assModeChanged || boldChanged) {
             [self setStringProperty:"sub-bold" value:bold ? @"yes" : @"no"];
         }
-        if (modeChanged || outlineSizeChanged) {
+        if (modeChanged || assModeChanged || outlineSizeChanged) {
             mpv_set_property(_mpv, "sub-outline-size", MPV_FORMAT_DOUBLE, &outline);
         }
     }
@@ -2443,16 +2618,65 @@ static void nuvioMpvWakeup(void *ctx) {
         [self setStringProperty:"sub-filter-sdh-harder" value:stripSdh ? @"yes" : @"no"];
     }
 
-    _hasAppliedSubtitleStyle = YES;
-    _appliedSubtitleUseLibass = useLibass;
     _appliedSubtitleTextColor = resolvedTextColor;
     _appliedSubtitleBackgroundColor = resolvedBackgroundColor;
     _appliedSubtitleOutlineColor = resolvedOutlineColor;
     _appliedSubtitleOutlineSize = outline;
-    _appliedSubtitleBold = bold;
-    _appliedSubtitleFontSize = size;
-    _appliedSubtitlePosition = position;
     _appliedSubtitleStripSdh = stripSdh;
+}
+
+- (void)syncSubtitleTrackOverride {
+    if (!_mpv) return;
+    std::lock_guard<std::mutex> styleLock(_subtitleStyleMutex);
+    if (!_hasAppliedSubtitleStyle) return;
+    [self syncSubtitleTrackOverrideLocked:NO];
+}
+
+- (BOOL)syncSubtitleTrackOverrideLocked:(BOOL)force {
+    if (!_mpv) return NO;
+    NSString *subCodec = [[[self stringProperty:"current-tracks/sub/codec" fallback:@""]
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
+    BOOL isAss = [subCodec isEqualToString:@"ass"] || [subCodec isEqualToString:@"ssa"];
+    double assScale = _appliedSubtitleFontSize / 54.0;
+    NSString *assOverride = !isAss
+        ? @"no"
+        : (!_appliedSubtitleUseLibass ? @"force" : (fabs(assScale - 1.0) <= 0.001 ? @"no" : @"scale"));
+    double effectiveScale = [assOverride isEqualToString:@"scale"] ? assScale : 1.0;
+    int64_t effectivePosition = [assOverride isEqualToString:@"scale"] ? 100 : _appliedSubtitleRawPosition;
+    NSString *styleOverride = [assOverride isEqualToString:@"force"]
+        ? (_appliedSubtitleBold ? @"Bold=1" : @"Bold=0")
+        : @"";
+
+    BOOL overrideChanged = force || ![_appliedSubtitleAssOverride isEqualToString:assOverride];
+    BOOL styleOverrideChanged = force || overrideChanged || ![_appliedSubtitleAssStyleOverride isEqualToString:styleOverride];
+    BOOL scaleChanged = force || _appliedSubtitleScale != effectiveScale;
+    BOOL positionChanged = force || _appliedSubtitlePosition != effectivePosition;
+
+    if (overrideChanged) {
+        [self setStringProperty:"sub-ass-override" value:assOverride];
+    }
+    if (styleOverrideChanged) {
+        const char *styleOverridesCommand[] = {
+            "change-list",
+            "sub-ass-style-overrides",
+            styleOverride.length == 0 ? "clr" : "set",
+            styleOverride.length == 0 ? "" : styleOverride.UTF8String,
+            NULL
+        };
+        mpv_command(_mpv, styleOverridesCommand);
+    }
+    if (scaleChanged) {
+        mpv_set_property(_mpv, "sub-scale", MPV_FORMAT_DOUBLE, &effectiveScale);
+    }
+    if (positionChanged) {
+        mpv_set_property(_mpv, "sub-pos", MPV_FORMAT_INT64, &effectivePosition);
+    }
+
+    _appliedSubtitleAssOverride = assOverride;
+    _appliedSubtitleAssStyleOverride = styleOverride;
+    _appliedSubtitleScale = effectiveScale;
+    _appliedSubtitlePosition = effectivePosition;
+    return overrideChanged;
 }
 
 - (double)doubleProperty:(const char *)name fallback:(double)fallback {
@@ -2562,6 +2786,7 @@ static void nuvioMpvWakeup(void *ctx) {
             @"id": [NSString stringWithFormat:@"%lld", trackId],
             @"label": label ?: @"",
             @"language": language ?: @"",
+            @"codec": codec ?: @"",
             @"selected": @(selected),
             @"forced": @(forced),
         }];
@@ -2591,7 +2816,9 @@ static void nuvioMpvWakeup(void *ctx) {
         ?: ([type isEqualToString:@"sub"]
             ? [NSString stringWithFormat:@"Subtitle %d", index + 1]
             : [NSString stringWithFormat:@"Track %d", index + 1]);
-    NSString *codecName = [self codecDisplayName:codec] ?: [self codecDisplayName:decoderDescription];
+    NSString *codecName = [type isEqualToString:@"sub"]
+        ? nil
+        : ([self codecDisplayName:codec] ?: [self codecDisplayName:decoderDescription]);
     NSString *channelName = [type isEqualToString:@"audio"]
         ? [self channelLayoutNameWithChannels:channels channelCount:channelCount]
         : nil;
@@ -2620,7 +2847,7 @@ static void nuvioMpvWakeup(void *ctx) {
 
 - (NSString *)channelLayoutNameWithChannels:(NSString *)channels channelCount:(int)channelCount {
     NSString *normalized = [self ifNotBlank:channels];
-    if (normalized && ![normalized isEqualToString:@"unknown"]) {
+    if (normalized && ![normalized.lowercaseString hasPrefix:@"unknown"]) {
         NSString *lower = normalized.lowercaseString;
         if ([lower isEqualToString:@"mono"]) return @"Mono";
         if ([lower isEqualToString:@"stereo"]) return @"Stereo";
@@ -3070,6 +3297,7 @@ Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_create(
     jstring controlsPageUrl,
     jint decoderPriority,
     jboolean nvidiaRtxSuperResolutionEnabled,
+    jboolean /*nvidiaRtxHdrEnabled*/,
     jobject eventSink
 ) {
     NSView *hostView = (__bridge NSView *)(void *)(intptr_t)hostViewPtr;
@@ -3618,7 +3846,8 @@ Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setSubtitleAppeara
     jstring font,
     jstring fontsDir,
     jstring shadowColor,
-    jfloat shadowOffset
+    jfloat shadowOffset,
+    jfloat shadowBlur
 ) {
     if (handle == 0) return;
     std::string fontName = jstringToString(env, font);
@@ -3629,6 +3858,7 @@ Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setSubtitleAppeara
         [player applySubtitleAppearanceWithFont:[NSString stringWithUTF8String:fontName.c_str()]
                                        fontsDir:[NSString stringWithUTF8String:dir.c_str()]
                                     shadowColor:[NSString stringWithUTF8String:shadow.c_str()]
-                                   shadowOffset:(double)shadowOffset];
+                                   shadowOffset:(double)shadowOffset
+                                     shadowBlur:(double)shadowBlur];
     });
 }

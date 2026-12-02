@@ -22,7 +22,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <clocale>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -50,6 +52,8 @@ namespace {
 
 JavaVM *gVm = nullptr;
 constexpr double kMaxVolumePercent = 200.0;
+constexpr uint64_t kOverlayReplyTag = 0x6f766c79;  // 'ovly': overlay-add reply_userdata (high 32 bits)
+constexpr int kDirtyReportedSnapSkipTicks = 90;
 
 struct Player {
     mpv_handle *mpv = nullptr;
@@ -82,6 +86,15 @@ struct Player {
     cairo_surface_t *snapSurf = nullptr;      // buffer mpv's overlay points at
     cairo_surface_t *snapSurfPrev = nullptr;  // kept one push longer: mpv may
                                               // still sample it mid-frame
+    // overlay-add is issued async: a synchronous mpv_command blocks the GTK thread
+    // ~3.5ms per frame waiting on the busy playback core. mpv copies the pixels
+    // when the command EXECUTES, so a surface must not be freed while an add that
+    // points at it is still queued. Adds carry a sequence number, the event loop
+    // records completions, and overlayBarrier() (a synchronous no-op; mpv runs
+    // commands in order) drains the queue before any surface is freed.
+    std::atomic<uint64_t> overlaySeqIssued{0};
+    std::atomic<uint64_t> overlaySeqDone{0};
+    int64_t overlayAsyncAt = 0;
     bool snapInFlight = false;
     int snapWaitTicks = 0;  // watchdog: ticks spent waiting on the in-flight snapshot
     // Snapshot requests are generation-stamped: a watchdog reset (or teardown)
@@ -92,6 +105,10 @@ struct Player {
     GCancellable *snapCancel = nullptr;  // cancels the in-flight snapshot, owned
     int snapCooldownTicks = 0;  // watchdog backoff before the next request
     int snapResets = 0;         // consecutive watchdog resets without a snapshot
+    int snapStill = 0;          // consecutive snapshots identical to the last pushed one
+    int snapSkip = 0;           // composite ticks left before the next request while still
+    bool overlayDirtyReported = false;
+    std::string lastUpdateJs;
     // Controls-state payload buffering (macOS/Windows parity): the first
     // updateControls arrives before the page defines window.playerControls, so a
     // fire-and-forget eval loses it and the loading screen shows a bare spinner
@@ -100,6 +117,16 @@ struct Player {
     // delivered): Kotlin dedups by structure and may never resend, so this is
     // also what restores the page after a web-process crash/reload.
     std::string pendingControlsJson;
+    std::mutex subtitleStyleMutex;
+    bool hasAppliedSubtitleStyle = false;
+    bool subtitleUseLibass = true;
+    bool subtitleBold = false;
+    double subtitleFontSize = 54.0;
+    int64_t subtitleRawPosition = 90;
+    std::string appliedSubtitleAssOverride;
+    std::string appliedSubtitleAssStyleOverride;
+    double appliedSubtitleScale = 1.0;
+    int64_t appliedSubtitlePosition = 90;
     std::atomic<bool> firstFrameShown{false};  // gates the loading-screen composite
     // Keyboard shortcuts render a small feedback toast in the page without
     // revealing the chrome, so they open the composite gate for a bounded
@@ -213,6 +240,34 @@ void gtkSync(std::function<void()> fn) {
     g_main_context_invoke(nullptr, syncTrampoline, &s);
     std::unique_lock<std::mutex> lock(s.m);
     s.cv.wait(lock, [&] { return s.done; });
+}
+
+// ---- X error handler -----------------------------------------------------
+// libmpv's X11 VO resets the process-wide X error handler to NULL (Xlib's
+// default, which exits on any X error) when it shuts down. Put the app's
+// handler back after each mpv instance is destroyed. Both steps run on the
+// GTK thread so a GDK error trap can't capture or undo the change.
+
+XErrorHandler gAppXErrorHandler = nullptr;
+std::once_flag gAppXErrorHandlerOnce;
+
+int ignoreXError(Display *, XErrorEvent *) { return 0; }
+
+void rememberAppXErrorHandler() {
+    std::call_once(gAppXErrorHandlerOnce, [] {
+        ensureGtk();
+        gtkSync([] {
+            // Xlib has no getter: swap in a no-op handler to read the current one.
+            XErrorHandler current = XSetErrorHandler(ignoreXError);
+            XSetErrorHandler(current);
+            gAppXErrorHandler = current;
+        });
+    });
+}
+
+void restoreAppXErrorHandler() {
+    if (!gAppXErrorHandler) return;
+    gtkSync([] { XSetErrorHandler(gAppXErrorHandler); });
 }
 
 // ---- small helpers -------------------------------------------------------
@@ -361,7 +416,14 @@ void onControlsEval(GObject *src, GAsyncResult *res, gpointer data) {
 // Deliver the pending controls payload, probing for window.playerControls so a
 // too-early push is detected and retried instead of silently short-circuited.
 // GTK thread only.
+void wakeSnapshots(Player *player) {
+    player->snapStill = 0;
+    player->snapSkip = 0;
+}
+
 void flushControlsJson(Player *player) {
+    wakeSnapshots(player);
+    player->lastUpdateJs.clear();
     if (!player->webview || player->pendingControlsJson.empty()) return;
     std::string script =
         "(function(){if(!window.playerControls)return 'missing';"
@@ -396,6 +458,20 @@ void setOverlayCursorHidden(Player *player, bool hidden) {
     NUVIO_LOG("overlay cursor %s", hidden ? "hidden" : "shown");
 }
 
+// Top-level ancestor of w (the root's direct child containing it), or 0 if w
+// is gone. Caller must hold an X error trap: w may belong to another client.
+Window x11ToplevelOf(Display *dpy, Window w) {
+    while (w) {
+        Window root = 0, parent = 0, *kids = nullptr;
+        unsigned int nkids = 0;
+        if (!XQueryTree(dpy, w, &root, &parent, &kids, &nkids)) return 0;
+        if (kids) XFree(kids);
+        if (parent == root || parent == 0) return w;
+        w = parent;
+    }
+    return 0;
+}
+
 // Give the overlay window real X input focus so the page's keydown handlers
 // run — the same position WKWebView (first responder) and WebView2 (SetFocus/
 // MoveFocus) hold on macOS/Windows. The overlay is composite-redirected but
@@ -406,20 +482,38 @@ void focusOverlay(Player *player) {
     GdkWindow *gw = gtk_widget_get_window(player->gtkWindow);
     if (!gw) return;
     Display *dpy = GDK_WINDOW_XDISPLAY(gw);
-    // Remember the previous focus owner (normally the AWT toplevel) so
-    // teardown can hand the keyboard back. Only on the first grab: re-grabs
-    // (fullscreen toggles, window refocus) must not save our own overlay.
-    if (!player->savedFocusXid) {
-        Window cur = 0;
-        int revert = 0;
-        XGetInputFocus(dpy, &cur, &revert);
-        if (cur != player->overlayXid && cur != None && cur != PointerRoot) {
-            player->savedFocusXid = cur;
+    GdkDisplay *gdpy = gdk_window_get_display(gw);
+    // Only move the keyboard within Nuvio, never take it from another app.
+    // XSetInputFocus bypasses the window manager, so on XWayland the
+    // compositor keeps showing the other app (e.g. a game on another monitor)
+    // as active while its keypresses land here (#729). This runs on every
+    // overlay creation, i.e. each new playback and auto-next episode, so only
+    // grab when X focus is already inside the Nuvio toplevel hosting the
+    // player. None/PointerRoot (e.g. a Wayland-native app is focused) count as
+    // "not ours". If skipped, the window focus listener re-grants focus once
+    // the user activates Nuvio.
+    Window cur = 0;
+    int revert = 0;
+    XGetInputFocus(dpy, &cur, &revert);
+    if (cur != player->overlayXid) {
+        bool ours = false;
+        if (cur != None && cur != PointerRoot) {
+            gdk_x11_display_error_trap_push(gdpy);
+            Window focusTop = x11ToplevelOf(dpy, cur);
+            ours = focusTop && focusTop == x11ToplevelOf(dpy, player->hostXid);
+            gdk_x11_display_error_trap_pop_ignored(gdpy);
         }
+        if (!ours) {
+            NUVIO_LOG("input focus 0x%lx is outside Nuvio; not grabbing", cur);
+            return;
+        }
+        // Remember the previous focus owner (normally the AWT toplevel) so
+        // teardown can hand the keyboard back. Only on the first grab:
+        // re-grabs (fullscreen toggles, window refocus) keep the original.
+        if (!player->savedFocusXid) player->savedFocusXid = cur;
     }
     // Route GTK-side key delivery to the webkit widget once the X events arrive.
     if (player->webview) gtk_widget_grab_focus(GTK_WIDGET(player->webview));
-    GdkDisplay *gdpy = gdk_window_get_display(gw);
     gdk_x11_display_error_trap_push(gdpy);
     XSetInputFocus(dpy, player->overlayXid, RevertToParent, CurrentTime);
     XFlush(dpy);
@@ -450,6 +544,8 @@ void onPlayerMessage(WebKitUserContentManager *, WebKitJavascriptResult *js, gpo
     // chrome faded out; every other event (cursor/keep-visible/toggle/...) means
     // it is up. cursorActivity also arrives while hidden (mouse woke the UI) and
     // must re-activate compositing so the fade-in is actually shown.
+    if (type) wakeSnapshots(player);
+    if (type) player->lastUpdateJs.clear();
     if (type) {
         if (strcmp(type, "setPlaybackState") == 0 ||
             strcmp(type, "setPlaybackStateQuiet") == 0) {
@@ -494,6 +590,13 @@ void onPlayerMessage(WebKitUserContentManager *, WebKitJavascriptResult *js, gpo
     if (valV) g_object_unref(valV);
 }
 
+void onOverlayDirty(WebKitUserContentManager *, WebKitJavascriptResult *, gpointer data) {
+    auto *player = static_cast<Player *>(data);
+    if (!playerAlive(player)) return;
+    player->overlayDirtyReported = true;
+    wakeSnapshots(player);
+}
+
 // The overlay toplevel is a child of the AWT canvas at the X level, and player
 // close races Compose's canvas teardown against dispose(): when AWT destroys
 // the canvas first, X cascade-destroys the overlay's window, GDK reports it
@@ -511,7 +614,26 @@ void onOverlayDestroyed(GtkWidget *, gpointer data) {
 
 // Free the snapshot buffers (safe to call with none allocated). Only after
 // overlay-remove or teardown — mpv's overlay points into snapSurf's data.
+bool overlayBusy(Player *player) {
+    return player->overlaySeqIssued.load() > player->overlaySeqDone.load();
+}
+
+void markOverlayDone(Player *player, uint64_t seq) {
+    uint64_t cur = player->overlaySeqDone.load();
+    while (cur < seq && !player->overlaySeqDone.compare_exchange_weak(cur, seq)) {}
+}
+
+// Block until every queued overlay-add has executed (and copied its pixels).
+void overlayBarrier(Player *player) {
+    if (!player->mpv || !overlayBusy(player)) return;
+    uint64_t issued = player->overlaySeqIssued.load();
+    const char *noop[] = {"ignore", nullptr};
+    mpv_command(player->mpv, noop);
+    markOverlayDone(player, issued);
+}
+
 void releaseSnapshots(Player *player) {
+    overlayBarrier(player);
     if (player->snapSurf) cairo_surface_destroy(player->snapSurf);
     if (player->snapSurfPrev) cairo_surface_destroy(player->snapSurfPrev);
     player->snapSurf = player->snapSurfPrev = nullptr;
@@ -524,6 +646,8 @@ struct SnapCtx {
     Player *player;
     int gen;
 };
+
+void presentOverlaySurface(Player *player, cairo_surface_t *surf);
 
 // Completion of the async controls snapshot: hand the premultiplied BGRA pixels
 // to mpv as an OSD overlay. Runs on the GTK thread like the tick that issued it.
@@ -552,6 +676,10 @@ void onOverlaySnapshot(GObject *src, GAsyncResult *res, gpointer data) {
     player->snapInFlight = false;
     player->snapResets = 0;
     if (!surf) return;
+    presentOverlaySurface(player, surf);
+}
+
+void presentOverlaySurface(Player *player, cairo_surface_t *surf) {
     if (cairo_image_surface_get_format(surf) != CAIRO_FORMAT_ARGB32 ||
         cairo_image_surface_get_width(surf) <= 0 ||
         cairo_image_surface_get_height(surf) <= 0 || !player->mpv) {
@@ -574,6 +702,34 @@ void onOverlaySnapshot(GObject *src, GAsyncResult *res, gpointer data) {
         }
     }
     cairo_surface_flush(surf);
+    cairo_surface_t *cur = player->snapSurf;
+    if (cur && player->overlayPushed &&
+        cairo_image_surface_get_width(cur) == cairo_image_surface_get_width(surf) &&
+        cairo_image_surface_get_height(cur) == cairo_image_surface_get_height(surf) &&
+        cairo_image_surface_get_stride(cur) == cairo_image_surface_get_stride(surf) &&
+        memcmp(cairo_image_surface_get_data(cur), cairo_image_surface_get_data(surf),
+               (size_t)cairo_image_surface_get_stride(surf) *
+                   cairo_image_surface_get_height(surf)) == 0) {
+        cairo_surface_destroy(surf);
+        if (player->snapStill < 1000) player->snapStill++;
+        if (player->snapStill >= 3) {
+            player->snapSkip = player->overlayDirtyReported
+                                   ? std::min(player->snapStill * 8, kDirtyReportedSnapSkipTicks)
+                                   : std::min(player->snapStill * 2, 15);
+        }
+        return;
+    }
+    player->snapStill = 0;
+    player->snapSkip = 0;
+    if (overlayBusy(player)) {
+        if (g_get_monotonic_time() - player->overlayAsyncAt < 500000) {
+            // The previous add is still queued in mpv: drop this frame. The next
+            // capture differs from snapSurf, so it is pushed a tick later.
+            cairo_surface_destroy(surf);
+            return;
+        }
+        overlayBarrier(player);  // reply overdue: drain the queue synchronously
+    }
     char addr[32], sw[16], sh[16], sstride[16];
     snprintf(addr, sizeof addr, "&%zu",
              (size_t)(uintptr_t)cairo_image_surface_get_data(surf));
@@ -582,7 +738,12 @@ void onOverlaySnapshot(GObject *src, GAsyncResult *res, gpointer data) {
     snprintf(sstride, sizeof sstride, "%d", cairo_image_surface_get_stride(surf));
     const char *cmd[] = {"overlay-add", "0", "0", "0", addr, "0",
                          "bgra", sw, sh, sstride, nullptr};
-    mpv_command(player->mpv, cmd);
+    // No add is queued (checked above), so every earlier add has copied its
+    // pixels and snapSurfPrev can be freed below.
+    uint64_t seq = player->overlaySeqIssued.fetch_add(1) + 1;
+    player->overlayAsyncAt = g_get_monotonic_time();
+    if (mpv_command_async(player->mpv, (kOverlayReplyTag << 32) | (seq & 0xffffffffu), cmd) < 0)
+        markOverlayDone(player, seq);
     player->overlayPushed = true;
     if (player->snapSurfPrev) cairo_surface_destroy(player->snapSurfPrev);
     player->snapSurfPrev = player->snapSurf;
@@ -663,6 +824,7 @@ void compositeOverlay(Player *player) {
                 player->overlayPushed = false;
                 releaseSnapshots(player);
             }
+            wakeSnapshots(player);
         }
     }
     if (!active) {
@@ -679,6 +841,8 @@ void compositeOverlay(Player *player) {
             // Backing off after a watchdog reset: a stalled web process gets no
             // relief from being asked again immediately.
             player->snapCooldownTicks--;
+        } else if (player->snapSkip > 0) {
+            player->snapSkip--;
         } else {
             player->snapInFlight = true;
             player->snapWaitTicks = 0;
@@ -773,7 +937,7 @@ std::string mpvGetStr(mpv_handle *mpv, const std::string &name) {
 
 // Build the formatted track list both the controls webview and the Kotlin
 // NativeMpvTrack decoder expect (macOS parity — mirrors tracksJsonForType):
-// [{"index":N,"id":"..","label":"..","language":"..","selected":bool,"forced":bool}]
+// [{"index":N,"id":"..","label":"..","language":"..","codec":"..","selected":bool,"forced":bool}]
 // (raw mpv track-list JSON does NOT match: id is an int, no index/label, lang!=language.)
 std::string buildTracksJson(mpv_handle *mpv, const char *wantedType) {
     if (!mpv) return "[]";
@@ -821,7 +985,7 @@ std::string buildTracksJson(mpv_handle *mpv, const char *wantedType) {
             extra += d;
         };
         if (isAudio) appendDetail(channels);
-        appendDetail(codec);
+        if (!isSub) appendDetail(codec);
         std::string label = extra.empty() ? base : base + " (" + extra + ")";
 
         if (!first) out += ",";
@@ -830,6 +994,7 @@ std::string buildTracksJson(mpv_handle *mpv, const char *wantedType) {
              + ",\"id\":\"" + std::to_string(id) + "\""
              + ",\"label\":\"" + jsonEscape(label) + "\""
              + ",\"language\":\"" + jsonEscape(lang) + "\""
+             + ",\"codec\":\"" + jsonEscape(codec) + "\""
              + ",\"selected\":" + (selected ? "true" : "false")
              + ",\"forced\":" + (forced ? "true" : "false")
              + "}";
@@ -838,6 +1003,8 @@ std::string buildTracksJson(mpv_handle *mpv, const char *wantedType) {
     out += "]";
     return out;
 }
+
+static void syncLinuxSubtitleTrackOverride(Player *p, bool force);
 
 gboolean pushPlayerUpdate(gpointer data) {
     auto *player = static_cast<Player *>(data);
@@ -873,6 +1040,7 @@ gboolean pushPlayerUpdate(gpointer data) {
     volumeLevel = std::max(0.0, std::min(kMaxVolumePercent / 100.0, volumeLevel));
     bool paused = mpvGetFlag(player->mpv, "pause");
     bool loading = playerLoading(player);
+    syncLinuxSubtitleTrackOverride(player, false);
     std::string audioTracks = buildTracksJson(player->mpv, "audio");
     std::string subtitleTracks = buildTracksJson(player->mpv, "sub");
     char head[224];
@@ -881,6 +1049,8 @@ gboolean pushPlayerUpdate(gpointer data) {
              duration, position, bufferedPosition, volumeLevel, paused ? "true" : "false", loading ? "true" : "false");
     std::string js = std::string(head) + audioTracks +
                      ",subtitleTracks:" + subtitleTracks + "})";
+    if (js == player->lastUpdateJs) return G_SOURCE_CONTINUE;
+    player->lastUpdateJs = js;
     evalJs(player->webview, js);
     return G_SOURCE_CONTINUE;
 }
@@ -999,6 +1169,8 @@ gboolean createWebviewOnGtk(gpointer data) {
         wv = gWarmupView;
         g_signal_connect(gWarmupUcm, "script-message-received::player",
                          G_CALLBACK(onPlayerMessage), player);
+        g_signal_connect(gWarmupUcm, "script-message-received::overlayDirty",
+                         G_CALLBACK(onOverlayDirty), player);
         gWarmupWindow = nullptr;
         gWarmupView = nullptr;
         gWarmupUcm = nullptr;
@@ -1014,8 +1186,11 @@ gboolean createWebviewOnGtk(gpointer data) {
 
         WebKitUserContentManager *ucm = webkit_user_content_manager_new();
         webkit_user_content_manager_register_script_message_handler(ucm, "player");
+        webkit_user_content_manager_register_script_message_handler(ucm, "overlayDirty");
         g_signal_connect(ucm, "script-message-received::player",
                          G_CALLBACK(onPlayerMessage), player);
+        g_signal_connect(ucm, "script-message-received::overlayDirty",
+                         G_CALLBACK(onOverlayDirty), player);
 
         // WebKit's DMABUF renderer yields controls snapshots with degraded alpha —
         // the semi-transparent chrome scrim reads back near-opaque (NVIDIA: stale or
@@ -1231,6 +1406,8 @@ gboolean createWebviewOnGtk(gpointer data) {
     // Grab the keyboard for the page from the start (macOS grabs first-responder
     // at creation, Windows MoveFocus()es on controller setup) — the page's own
     // keydown handler is the only keyboard path, there is no Kotlin fallback.
+    // No-op if another app has focus (e.g. an auto-next while the user is in
+    // a game); see focusOverlay.
     focusOverlay(player);
 
     // Adoption consumed the warm view — spawn the next one in the background
@@ -1418,6 +1595,7 @@ gboolean warmupOnGtk(gpointer data) {
 
     WebKitUserContentManager *ucm = webkit_user_content_manager_new();
     webkit_user_content_manager_register_script_message_handler(ucm, "player");
+    webkit_user_content_manager_register_script_message_handler(ucm, "overlayDirty");
     // controlsReady = page scripts executed end to end (same readiness signal
     // the Windows warm-up waits for). One-shot latched; harmless after
     // adoption when the player's own handler is connected alongside.
@@ -1477,6 +1655,15 @@ void runEventLoop(Player *player) {
         mpv_event *event = mpv_wait_event(player->mpv, 0.05);
         if (!event || event->event_id == MPV_EVENT_NONE) continue;
         switch (event->event_id) {
+            case MPV_EVENT_COMMAND_REPLY:
+                if ((event->reply_userdata >> 32) == kOverlayReplyTag) {
+                    // Rebuild the full sequence number from its low 32 bits.
+                    uint64_t issued = player->overlaySeqIssued.load();
+                    uint64_t seq = (issued & ~0xffffffffull) | (event->reply_userdata & 0xffffffffu);
+                    if (seq > issued) seq -= 0x100000000ull;
+                    markOverlayDone(player, seq);
+                }
+                break;
             case MPV_EVENT_LOG_MESSAGE: {
                 auto *msg = static_cast<mpv_event_log_message *>(event->data);
                 if (msg) NUVIO_LOG("mpv[%s] %s: %s", msg->level, msg->prefix, msg->text);
@@ -1505,194 +1692,54 @@ void runEventLoop(Player *player) {
     }
 }
 
-// ---- mpv configuration ---------------------------------------------------
-//
-// Nuvio embeds libmpv in an AWT X11 window and draws its own controls, so it
-// cannot hand the user's mpv setup to the player wholesale. Options are applied
-// in three ordered layers; mpv keeps the last value set for an option, so each
-// layer overrides the one before it:
-//
-//   1. DEFAULTS     a tuned starting point the user is free to override.
-//   2. USER CONFIG  <config-dir>/mpv_nuvio.conf, pulled in via `include`.
-//   3. INVARIANTS   what Nuvio needs to embed and drive playback, plus the
-//                   renderer/GPU context it picked where the user made no usable
-//                   choice; applied last, so no config can break the player.
-//
-// Nuvio reads mpv_nuvio.conf rather than the user's mpv.conf, and never
-// auto-loads scripts: OSC/UI scripts (modernz, uosc, ...) assume mpv owns the
-// window and fight Nuvio's controls overlay. Users keep mpv.conf for standalone
-// mpv and put Nuvio-specific tuning in mpv_nuvio.conf.
-
-// Absolute path of Nuvio's mpv config, or empty when no config dir resolves.
-// NUVIO_MPV_CONFIG_DIR overrides the directory; otherwise mpv's usual location
-// is used ($XDG_CONFIG_HOME/mpv, else ~/.config/mpv).
-std::string nuvioMpvConfigPath() {
-    std::string dir;
-    if (const char *env = getenv("NUVIO_MPV_CONFIG_DIR"); env && *env) {
-        dir = env;
-    } else if (const char *xdg = getenv("XDG_CONFIG_HOME"); xdg && *xdg) {
-        dir = std::string(xdg) + "/mpv";
-    } else if (const char *home = getenv("HOME"); home && *home) {
-        dir = std::string(home) + "/.config/mpv";
+static void syncLinuxSubtitleTrackOverride(Player *p, bool force) {
+    if (!p || !p->mpv) return;
+    std::lock_guard<std::mutex> lock(p->subtitleStyleMutex);
+    if (!p->hasAppliedSubtitleStyle) return;
+    std::string codec = mpvGetStr(p->mpv, "current-tracks/sub/codec");
+    for (char &ch : codec) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     }
-    return dir.empty() ? std::string() : dir + "/mpv_nuvio.conf";
-}
+    bool isAss = codec == "ass" || codec == "ssa";
+    double assScale = p->subtitleFontSize / 54.0;
+    std::string assOverride = !isAss
+        ? "no"
+        : (!p->subtitleUseLibass ? "force" : (std::abs(assScale - 1.0) <= 0.001 ? "no" : "scale"));
+    double effectiveScale = assOverride == "scale" ? assScale : 1.0;
+    int64_t effectivePosition = assOverride == "scale" ? 100 : p->subtitleRawPosition;
+    std::string styleOverride = assOverride == "force"
+        ? (p->subtitleBold ? "Bold=1" : "Bold=0")
+        : "";
 
-// One init attempt. Null members mean "leave to the user config", so a value the
-// user pinned is never overwritten by a retry.
-struct MpvAttempt {
-    const char *gpuContext;
-    const char *vo;
-};
+    bool overrideChanged = force || p->appliedSubtitleAssOverride != assOverride;
+    bool styleOverrideChanged = force || overrideChanged || p->appliedSubtitleAssStyleOverride != styleOverride;
+    bool scaleChanged = force || p->appliedSubtitleScale != effectiveScale;
+    bool positionChanged = force || p->appliedSubtitlePosition != effectivePosition;
 
-// Embedding draws into the host window's X11 "wid", which only mpv's X11 GPU
-// contexts can do. A Wayland/DRM/display context ignores "wid" and opens a
-// window of its own, so such a value is a misconfiguration rather than a
-// preference and must not be honored.
-bool isEmbeddableGpuContext(const std::string &context) {
-    return context == "x11" || context == "x11egl" || context == "x11vk";
-}
-
-// The settings Nuvio's init strategy reasons about, as they stand once
-// mpv_nuvio.conf has been applied.
-struct UserMpvConfig {
-    bool pinsGpuContext = false;
-    bool pinsVo = false;
-    std::string gpuContext;
-    std::string vo;
-    std::string hwdec;
-};
-
-// mpv exposes option values only after mpv_initialize, but the real player needs
-// the user's gpu-context *before* it initializes (the context cannot be changed
-// afterwards). Resolve it on a throwaway headless handle rather than parsing the
-// config file here: mpv applies its own include/profile/comment rules, so this
-// stays correct for configs a hand-written scanner would misread. Costs ~5 ms —
-// no window, no GPU, no audio device.
-UserMpvConfig probeUserMpvConfig(const std::string &confPath) {
-    UserMpvConfig cfg;
-    if (confPath.empty()) return cfg;
-    mpv_handle *m = mpv_create();
-    if (!m) return cfg;
-    mpv_set_option_string(m, "config", "no");
-    mpv_set_option_string(m, "load-scripts", "no");
-    mpv_set_option_string(m, "terminal", "no");
-    // Sentinels: anything still holding these afterwards was not set by the user.
-    mpv_set_option_string(m, "vo", "null");
-    mpv_set_option_string(m, "ao", "null");
-    mpv_set_option_string(m, "include", confPath.c_str());
-    if (mpv_initialize(m) >= 0) {
-        auto read = [&](const char *name, std::string &out) {
-            char *value = nullptr;
-            if (mpv_get_property(m, name, MPV_FORMAT_STRING, &value) >= 0 && value) {
-                out = value;
-                mpv_free(value);
-            }
+    if (overrideChanged) {
+        mpv_set_property_string(p->mpv, "sub-ass-override", assOverride.c_str());
+    }
+    if (styleOverrideChanged) {
+        const char *styleOverridesCommand[] = {
+            "change-list",
+            "sub-ass-style-overrides",
+            styleOverride.empty() ? "clr" : "set",
+            styleOverride.empty() ? "" : styleOverride.c_str(),
+            nullptr
         };
-        read("gpu-context", cfg.gpuContext);
-        read("vo", cfg.vo);
-        read("hwdec", cfg.hwdec);
-        // An unset gpu-context reads back empty; vo still reads "null" (ours).
-        // "auto" is mpv's own probe, which may land on Wayland — treat it, and any
-        // context that cannot embed, as unset so Nuvio's X11 probe order applies.
-        cfg.pinsGpuContext = isEmbeddableGpuContext(cfg.gpuContext);
-        cfg.pinsVo = !cfg.vo.empty() && cfg.vo != "null";
-        if (!cfg.gpuContext.empty() && !cfg.pinsGpuContext) {
-            NUVIO_ERR("ignoring gpu-context=%s from %s: it cannot embed into the "
-                      "player window; use x11vk or x11egl",
-                      cfg.gpuContext.c_str(), confPath.c_str());
-        }
-    } else {
-        NUVIO_ERR("could not probe %s; using Nuvio defaults", confPath.c_str());
+        mpv_command(p->mpv, styleOverridesCommand);
     }
-    mpv_destroy(m);
-    return cfg;
-}
-
-// Layer 1 — overridable by mpv_nuvio.conf.
-void applyMpvDefaults(mpv_handle *m) {
-    // Hardware decoding; gpu-hwdec-interop lets the VO take the direct path
-    // instead of copying frames back through system memory.
-    mpv_set_option_string(m, "hwdec", "auto");
-    mpv_set_option_string(m, "gpu-hwdec-interop", "auto");
-    mpv_set_option_string(m, "vd-lavc-threads", "0");
-    mpv_set_option_string(m, "audio-channels", "auto");
-    // Hand the display the source colorimetry where the compositor supports it,
-    // rather than tone-mapping to SDR unconditionally.
-    mpv_set_option_string(m, "target-colorspace-hint", "yes");
-    mpv_set_option_string(m, "target-colorspace-hint-mode", "source");
-}
-
-// Layer 3a — the renderer and GPU context Nuvio selected for this attempt. Both
-// are null whenever the user made a usable choice of their own, so this only ever
-// fills a gap; it runs after the include so a value Nuvio had to reject (an
-// unembeddable gpu-context) cannot survive.
-void applyMpvAttempt(mpv_handle *m, const MpvAttempt &attempt) {
-    // gpu-next (libplacebo) is the modern renderer; it implements the
-    // tone-mapping, gamut-mapping and peak-detection paths vo_gpu falls back on.
-    if (attempt.vo) mpv_set_option_string(m, "vo", attempt.vo);
-    if (attempt.gpuContext) mpv_set_option_string(m, "gpu-context", attempt.gpuContext);
-}
-
-// Layer 3b — applied after the user config, so these always win.
-void applyMpvInvariants(mpv_handle *m, const std::string &wid,
-                        const std::string &headerFields, jlong initialPositionMs,
-                        bool playWhenReady, jint decoderPriority) {
-    // Never read the user's mpv.conf, and never auto-load scripts.
-    mpv_set_option_string(m, "config", "no");
-    mpv_set_option_string(m, "load-scripts", "no");
-    // Embed into the host AWT Canvas's X11 window.
-    if (!wid.empty()) mpv_set_option_string(m, "wid", wid.c_str());
-    // Nuvio renders its own controls: keep mpv silent and non-interactive.
-    mpv_set_option_string(m, "osc", "no");
-    mpv_set_option_string(m, "osd-level", "0");
-    mpv_set_option_string(m, "input-default-bindings", "no");
-    mpv_set_option_string(m, "input-vo-keyboard", "no");
-    mpv_set_option_string(m, "input-cursor", "no");
-    mpv_set_option_string(m, "cursor-autohide", "no");
-    // The app owns playlist and lifecycle; mpv idles instead of exiting at EOF.
-    mpv_set_option_string(m, "keep-open", "yes");
-    mpv_set_option_string(m, "idle", "yes");
-    mpv_set_option_string(m, "force-seekable", "yes");
-    // The volume UI reports levels against kMaxVolumePercent, so the ceiling has
-    // to match it rather than mpv's default of 100.
-    mpv_set_option_string(m, "volume-max", "200");
-    // Bring the VO/OSD up before the first decoded frame so the controls overlay
-    // (including the loading screen) can render via overlay-add while a slow or
-    // non-faststart file is still opening, instead of leaving a black gap. This
-    // also makes mpv_initialize surface the GPU-context failures the attempt loop
-    // relies on.
-    mpv_set_option_string(m, "force-window", "immediate");
-
-    // Decoder priority comes from Nuvio's settings UI, so it outranks the config:
-    // 0 = hardware only, 2 = software only, anything else = hardware with a
-    // software fallback.
-    if (decoderPriority == 0) {
-        mpv_set_option_string(m, "vd-lavc-software-fallback", "no");
-    } else if (decoderPriority == 2) {
-        mpv_set_option_string(m, "hwdec", "no");
-        mpv_set_option_string(m, "vd-lavc-software-fallback", "yes");
-    } else {
-        mpv_set_option_string(m, "vd-lavc-software-fallback", "yes");
+    if (scaleChanged) {
+        mpvSetDouble(p->mpv, "sub-scale", effectiveScale);
     }
-
-    // NUVIO_MPV_AUDIO_DEVICE pins the output device (names from
-    // `mpv --audio-device=help`) for HDMI/passthrough testing. Unset leaves mpv's
-    // default routing, i.e. the system default sink.
-    if (const char *audioDevice = getenv("NUVIO_MPV_AUDIO_DEVICE");
-        audioDevice && *audioDevice) {
-        mpv_set_option_string(m, "audio-device", audioDevice);
+    if (positionChanged) {
+        std::string pos = std::to_string(effectivePosition);
+        mpv_set_property_string(p->mpv, "sub-pos", pos.c_str());
     }
-
-    // Per-playback state supplied by the caller.
-    if (!headerFields.empty()) {
-        mpv_set_option_string(m, "http-header-fields", headerFields.c_str());
-    }
-    if (initialPositionMs > 0) {
-        std::string start = std::to_string(initialPositionMs / 1000.0);
-        mpv_set_option_string(m, "start", start.c_str());
-    }
-    if (!playWhenReady) mpv_set_option_string(m, "pause", "yes");
+    p->appliedSubtitleAssOverride = assOverride;
+    p->appliedSubtitleAssStyleOverride = styleOverride;
+    p->appliedSubtitleScale = effectiveScale;
+    p->appliedSubtitlePosition = effectivePosition;
 }
 
 } // namespace
@@ -1718,6 +1765,15 @@ extern "C" {
 // types once and canonically; the bridge thread's gtk_init then no-ops.
 // Approach from skoruppa's linux-webkitgtk branch (initGtkEarly).
 JNIEXPORT jboolean JNICALL NP(initGtkEarly)(JNIEnv *, jobject) {
+    const char *waylandDisplay = std::getenv("WAYLAND_DISPLAY");
+    const char *sessionType = std::getenv("XDG_SESSION_TYPE");
+    if ((waylandDisplay && *waylandDisplay) ||
+        (sessionType && std::strcmp(sessionType, "wayland") == 0)) {
+        // Rootless XWayland leaves X11 windows un-reparented. AWT needs to know
+        // before it creates the first window, or its canvas can keep stale bounds.
+        setenv("_JAVA_AWT_WM_NONREPARENTING", "1", 0);
+    }
+
     // Same backend pin as gtkThreadMain: the controls overlay is driven with
     // X11/XComposite, so GTK must not come up on the Wayland backend here.
     gdk_set_allowed_backends("x11");
@@ -1734,13 +1790,14 @@ JNIEXPORT jlong JNICALL NP(create)(
     JNIEnv *env, jobject /*thiz*/, jlong hostViewPtr, jstring sourceUrl,
     jobjectArray headerLines, jboolean playWhenReady, jlong initialPositionMs,
     jstring controlsPageUrl, jint decoderPriority,
-    jboolean /*nvidiaRtxSuperResolutionEnabled*/, jobject eventSink) {
+    jboolean /*nvidiaRtxSuperResolutionEnabled*/, jboolean /*nvidiaRtxHdrEnabled*/, jobject eventSink) {
 
     // libmpv requires LC_NUMERIC=C (e.g. non-"C" locales with comma
     // decimals make mpv_create fail); the JVM uses java.util.Locale, so
     // this C-level change does not affect Java number formatting.
     setlocale(LC_NUMERIC, "C");
 
+    rememberAppXErrorHandler();
     auto *player = new Player();
     player->mpv = mpv_create();
     if (!player->mpv) {
@@ -1771,78 +1828,122 @@ JNIEXPORT jlong JNICALL NP(create)(
         if (!headers.empty()) headerFields = joinHeaderFields(headers);
     }
 
-    // Resolve the user's config once, then apply the three option layers in order
-    // for every attempt (see the "mpv configuration" note above).
-    const std::string nuvioConf = nuvioMpvConfigPath();
-    const UserMpvConfig userCfg = probeUserMpvConfig(nuvioConf);
-    if (!nuvioConf.empty()) {
-        NUVIO_LOG("mpv config %s: vo=%s gpu-context=%s hwdec=%s", nuvioConf.c_str(),
-                  userCfg.pinsVo ? userCfg.vo.c_str() : "(default)",
-                  userCfg.pinsGpuContext ? userCfg.gpuContext.c_str() : "(default)",
-                  userCfg.hwdec.empty() ? "(default)" : userCfg.hwdec.c_str());
-    }
-
-    auto configure = [&](mpv_handle *m, const MpvAttempt &attempt) {
+    auto configure = [&](mpv_handle *m, const char *gpuCtx, const char *hwdec) {
         // Surface mpv's own diagnostics (drained by the event thread).
         mpv_request_log_messages(m, nuvioDebug() ? "v" : "no");
-        applyMpvDefaults(m);
-        if (!nuvioConf.empty()) mpv_set_option_string(m, "include", nuvioConf.c_str());
-        applyMpvAttempt(m, attempt);
-        applyMpvInvariants(m, wid, headerFields, initialPositionMs,
-                           playWhenReady == JNI_TRUE, decoderPriority);
+        // Embed into the host AWT Canvas's X11 window.
+        if (!wid.empty()) mpv_set_option_string(m, "wid", wid.c_str());
+
+        // Nuvio renders its own controls; keep mpv silent and non-interactive.
+        mpv_set_option_string(m, "osc", "no");
+        mpv_set_option_string(m, "osd-level", "0");
+        mpv_set_option_string(m, "input-default-bindings", "no");
+        mpv_set_option_string(m, "input-vo-keyboard", "no");
+        mpv_set_option_string(m, "input-cursor", "no");
+        mpv_set_option_string(m, "cursor-autohide", "no");
+        mpv_set_option_string(m, "keep-open", "yes");
+        mpv_set_option_string(m, "sub-ass-override", "no");
+        mpv_set_option_string(m, "volume-max", "200");
+        mpv_set_option_string(m, "idle", "yes");
+        mpv_set_option_string(m, "vo", "gpu");
+        // Bring the VO/OSD up immediately (before the first decoded frame) so the
+        // controls overlay — including the loading screen — can render via
+        // overlay-add while a slow/non-faststart file is still opening, instead of
+        // a black gap. (This also makes mpv_initialize itself surface GPU-context
+        // failures, which the attempt loop below relies on.)
+        mpv_set_option_string(m, "force-window", "immediate");
+        // Force an X11 GPU context so mpv embeds into the host window's X11
+        // "wid". Under a Wayland session mpv would otherwise pick its native
+        // Wayland backend, which cannot embed into a foreign surface and opens
+        // a separate window instead. The host AWT window is X11 (XWayland), so
+        // X11 embedding composites correctly inside the Nuvio window.
+        mpv_set_option_string(m, "gpu-context", gpuCtx);
+        mpv_set_option_string(m, "force-seekable", "yes");
+
+        // Decoder config mirrors the macOS bridge for parity (mac: hwdec=auto +
+        // gpu-hwdec-interop=auto + decoderPriority handling). gpu-hwdec-interop=auto
+        // lets vo=gpu use direct hardware decode instead of the slow copy-back path.
+        mpv_set_option_string(m, "audio-channels", "auto");
+        // NUVIO_MPV_AUDIO_DEVICE pins mpv's audio output device (names from
+        // `mpv --audio-device=help`) for HDMI/passthrough testing — same role
+        // as the GPU_CONTEXT/HWDEC overrides below. Unset = mpv's default
+        // routing (the system default sink).
+        const char *audioDevEnv = getenv("NUVIO_MPV_AUDIO_DEVICE");
+        if (audioDevEnv && *audioDevEnv) {
+            mpv_set_option_string(m, "audio-device", audioDevEnv);
+        }
+        mpv_set_option_string(m, "hwdec", hwdec);
+        mpv_set_option_string(m, "gpu-hwdec-interop", "auto");
+        if (decoderPriority == 0) {
+            mpv_set_option_string(m, "vd-lavc-software-fallback", "no");
+        } else if (decoderPriority == 2) {
+            mpv_set_option_string(m, "hwdec", "no");
+            mpv_set_option_string(m, "vd-lavc-software-fallback", "yes");
+        } else {
+            mpv_set_option_string(m, "vd-lavc-software-fallback", "yes");
+        }
+        mpv_set_option_string(m, "vd-lavc-threads", "0");
+        mpv_set_option_string(m, "target-colorspace-hint", "yes");
+        mpv_set_option_string(m, "target-colorspace-hint-mode", "source");
+
+        if (!headerFields.empty()) {
+            mpv_set_option_string(m, "http-header-fields", headerFields.c_str());
+        }
+        if (initialPositionMs > 0) {
+            std::string start = std::to_string(initialPositionMs / 1000.0);
+            mpv_set_option_string(m, "start", start.c_str());
+        }
+        if (!playWhenReady) {
+            mpv_set_option_string(m, "pause", "yes");
+        }
     };
 
-    // Nuvio only ever second-guesses its own defaults. Whatever the user pinned in
-    // mpv_nuvio.conf is re-applied by the include layer on every attempt, so a
-    // pinned setting is tried exactly once instead of being retried identically.
-    //
-    // Otherwise probe the two X11 contexts: x11vk first, because NVIDIA's
-    // proprietary EGL refuses to make a context current on the foreign AWT window
-    // (x11egl then fails at mpv_initialize), while Vulkan embeds there correctly;
-    // x11egl second, as the proven path on Mesa and on drivers without Vulkan. The
-    // last entry drops back to the legacy gpu VO for builds whose libmpv has no
-    // libplacebo, and is skipped when the user chose their own VO.
-    std::vector<MpvAttempt> attempts;
-    if (userCfg.pinsGpuContext) {
-        attempts.push_back({nullptr, userCfg.pinsVo ? nullptr : "gpu-next"});
-    } else {
-        attempts.push_back({"x11vk", userCfg.pinsVo ? nullptr : "gpu-next"});
-        attempts.push_back({"x11egl", userCfg.pinsVo ? nullptr : "gpu-next"});
-        if (!userCfg.pinsVo) attempts.push_back({"x11egl", "gpu"});
-    }
-
+    // Attempt 1: x11egl — the proven path on Mesa (Intel/AMD). Attempt 2: x11vk —
+    // NVIDIA's proprietary EGL refuses to make a context current on the foreign
+    // AWT window (mpv_initialize fails via force-window=immediate), while Vulkan
+    // embeds fine there; its native hwdec interop corrupts frames on NVIDIA, so
+    // the retry pairs it with copy-back NVDEC (harmless elsewhere: unavailable
+    // hwdec just falls back to software). NUVIO_MPV_GPU_CONTEXT / NUVIO_MPV_HWDEC
+    // env overrides pin a single attempt for testing.
+    const char *gpuCtxEnv = getenv("NUVIO_MPV_GPU_CONTEXT");
+    const char *hwdecEnv = getenv("NUVIO_MPV_HWDEC");
+    bool ctxPinned = gpuCtxEnv && *gpuCtxEnv;
+    struct Attempt { const char *ctx; const char *hwdec; };
+    Attempt attempts[2] = {
+        {ctxPinned ? gpuCtxEnv : "x11egl", (hwdecEnv && *hwdecEnv) ? hwdecEnv : "auto"},
+        {"x11vk", (hwdecEnv && *hwdecEnv) ? hwdecEnv : "nvdec-copy"},
+    };
+    int nAttempts = ctxPinned ? 1 : 2;
     int initResult = MPV_ERROR_GENERIC;
-    for (size_t a = 0; a < attempts.size(); ++a) {
+    for (int a = 0; a < nAttempts; ++a) {
         if (!player->mpv) player->mpv = mpv_create();
         if (!player->mpv) {
             NUVIO_ERR("mpv_create() returned NULL on retry");
             break;
         }
-        configure(player->mpv, attempts[a]);
+        configure(player->mpv, attempts[a].ctx, attempts[a].hwdec);
         initResult = mpv_initialize(player->mpv);
         if (initResult >= 0) {
             if (a > 0) {
-                NUVIO_ERR("mpv initialized on fallback attempt %zu (gpu-context=%s vo=%s)",
-                          a + 1, attempts[a].gpuContext ? attempts[a].gpuContext : "(config)",
-                          attempts[a].vo ? attempts[a].vo : "(config)");
+                NUVIO_ERR("gpu-context %s failed to initialize; using %s instead",
+                          attempts[0].ctx, attempts[a].ctx);
             }
             break;
         }
-        NUVIO_ERR("mpv_initialize failed (gpu-context=%s vo=%s): %s",
-                  attempts[a].gpuContext ? attempts[a].gpuContext : "(config)",
-                  attempts[a].vo ? attempts[a].vo : "(config)",
+        NUVIO_ERR("mpv_initialize failed (gpu-context=%s): %s", attempts[a].ctx,
                   mpv_error_string(initResult));
         // Drain any queued log messages explaining the failure.
         for (int i = 0; i < 50; ++i) {
             mpv_event *ev = mpv_wait_event(player->mpv, 0.0);
             if (!ev || ev->event_id == MPV_EVENT_NONE) break;
             if (ev->event_id == MPV_EVENT_LOG_MESSAGE) {
-                auto *msg = static_cast<mpv_event_log_message *>(ev->data);
-                if (msg) NUVIO_LOG("mpv[%s] %s: %s", msg->level, msg->prefix, msg->text);
+                auto *m = static_cast<mpv_event_log_message *>(ev->data);
+                if (m) NUVIO_LOG("mpv[%s] %s: %s", m->level, m->prefix, m->text);
             }
         }
         mpv_destroy(player->mpv);
         player->mpv = nullptr;
+        restoreAppXErrorHandler();
     }
     if (!player->mpv || initResult < 0) {
         delete player;
@@ -1905,6 +2006,7 @@ JNIEXPORT void JNICALL NP(dispose)(JNIEnv *env, jobject, jlong handle) {
     if (player->eventThread.joinable()) player->eventThread.join();
     if (player->eventSink) env->DeleteGlobalRef(player->eventSink);
     if (player->mpv) mpv_terminate_destroy(player->mpv);
+    restoreAppXErrorHandler();
     delete player;
 }
 
@@ -1922,11 +2024,13 @@ JNIEXPORT void JNICALL NP(seekTo)(JNIEnv *, jobject, jlong handle, jlong positio
     p->ended.store(false);
 }
 
+// Exact: mpv keeps relative seeks on keyframes by default, which can overshoot by
+// up to one GOP (often ~10 s).
 JNIEXPORT void JNICALL NP(seekBy)(JNIEnv *, jobject, jlong handle, jlong offsetMs) {
     Player *p = asPlayer(handle);
     if (!p) return;
     std::string delta = std::to_string(offsetMs / 1000.0);
-    const char *cmd[] = {"seek", delta.c_str(), "relative", nullptr};
+    const char *cmd[] = {"seek", delta.c_str(), "relative+exact", nullptr};
     mpv_command(p->mpv, cmd);
     p->ended.store(false);
 }
@@ -2113,7 +2217,17 @@ JNIEXPORT void JNICALL NP(applySubtitleStyle)(
     jboolean useLibass, jboolean stripSdh) {
     Player *p = asPlayer(handle);
     if (!p) return;
-    mpv_set_property_string(p->mpv, "sub-ass-override", "scale");
+    double size = std::max(18.0, std::min(120.0, static_cast<double>(fontSize)));
+    int64_t position = std::max(0, std::min(150, static_cast<int>(subPos)));
+    {
+        std::lock_guard<std::mutex> lock(p->subtitleStyleMutex);
+        p->hasAppliedSubtitleStyle = true;
+        p->subtitleUseLibass = useLibass == JNI_TRUE;
+        p->subtitleBold = bold == JNI_TRUE;
+        p->subtitleFontSize = size;
+        p->subtitleRawPosition = position;
+    }
+    syncLinuxSubtitleTrackOverride(p, true);
     mpv_set_property_string(p->mpv, "sub-color", jstringToUtf8(env, textColor).c_str());
     mpv_set_property_string(p->mpv, "sub-border-color", jstringToUtf8(env, outlineColor).c_str());
     std::string background = jstringToUtf8(env, backgroundColor);
@@ -2124,10 +2238,7 @@ JNIEXPORT void JNICALL NP(applySubtitleStyle)(
     std::string border = std::to_string(outlineSize);
     mpv_set_property_string(p->mpv, "sub-border-size", border.c_str());
     mpv_set_property_string(p->mpv, "sub-bold", bold == JNI_TRUE ? "yes" : "no");
-    std::string size = std::to_string(fontSize);
-    mpv_set_property_string(p->mpv, "sub-font-size", size.c_str());
-    std::string pos = std::to_string(subPos);
-    mpv_set_property_string(p->mpv, "sub-pos", pos.c_str());
+    mpvSetDouble(p->mpv, "sub-font-size", size);
     // Strip captions written for deaf and hard-of-hearing viewers.
     mpv_set_property_string(p->mpv, "sub-filter-sdh", stripSdh == JNI_TRUE ? "yes" : "no");
     mpv_set_property_string(p->mpv, "sub-filter-sdh-harder", stripSdh == JNI_TRUE ? "yes" : "no");
@@ -2135,7 +2246,7 @@ JNIEXPORT void JNICALL NP(applySubtitleStyle)(
 
 JNIEXPORT void JNICALL NP(setSubtitleAppearance)(
     JNIEnv *env, jobject, jlong handle, jstring font, jstring fontsDir, jstring shadowColor,
-    jfloat shadowOffset) {
+    jfloat shadowOffset, jfloat shadowBlur) {
     Player *p = asPlayer(handle);
     if (!p) return;
     std::string dir = jstringToUtf8(env, fontsDir);
@@ -2144,6 +2255,8 @@ JNIEXPORT void JNICALL NP(setSubtitleAppearance)(
     mpv_set_property_string(p->mpv, "sub-shadow-color", jstringToUtf8(env, shadowColor).c_str());
     std::string offset = std::to_string(shadowOffset);
     mpv_set_property_string(p->mpv, "sub-shadow-offset", offset.c_str());
+    std::string blur = std::to_string(shadowBlur);
+    mpv_set_property_string(p->mpv, "sub-blur", blur.c_str());
 }
 
 // ---- Phase 2 stubs: webview controls / window chrome / focus ------------
@@ -2160,6 +2273,7 @@ JNIEXPORT void JNICALL NP(updateControls)(JNIEnv *env, jobject, jlong handle, js
 }
 // Re-grant the overlay X input focus (initial grab happens at webview
 // creation; Kotlin calls this on fullscreen changes and window refocus).
+// focusOverlay ignores it unless X focus is already inside Nuvio.
 JNIEXPORT void JNICALL NP(requestFocus)(JNIEnv *, jobject, jlong handle) {
     auto *player = reinterpret_cast<Player *>(handle);
     if (!player) return;

@@ -137,18 +137,27 @@ internal actual object DownloadsPlatformDownloader {
         onProgress: (downloadedBytes: Long, totalBytes: Long?) -> Unit,
     ): Long? {
         var resumeFromBytes = tempFile.partialLength()
-        var attemptedRangeRequest = resumeFromBytes > 0L
-        var response = sendDownloadRequest(request, if (attemptedRangeRequest) resumeFromBytes else null)
+        var response = sendDownloadRequest(request, resumeFromBytes.takeIf { it > 0L })
 
-        if (attemptedRangeRequest && response.statusCode() == 416) {
+        if (resumeFromBytes > 0L && (response.statusCode() == 416 ||
+                response.statusCode() == 206 && response.contentRange()?.start != resumeFromBytes)
+        ) {
             response.body().close()
-            tempFile.delete()
             resumeFromBytes = 0L
-            attemptedRangeRequest = false
             response = sendDownloadRequest(request, null)
         }
 
         val statusCode = response.statusCode()
+        val freshRangeEndExclusive = if (statusCode == 206 && resumeFromBytes == 0L) {
+            val range = response.contentRange()
+            if (range == null || range.start != 0L || range.total == null) {
+                response.body().close()
+                error("Download server returned an unusable byte range for a full request")
+            }
+            range.end + 1L
+        } else {
+            null
+        }
         if (statusCode !in 200..299) {
             response.body().close()
             if (statusCode == 408 || statusCode == 429 || statusCode in 500..599) {
@@ -157,7 +166,7 @@ internal actual object DownloadsPlatformDownloader {
             error("Download failed with HTTP $statusCode")
         }
 
-        val isPartialResume = attemptedRangeRequest && statusCode == 206 && resumeFromBytes > 0L
+        val isPartialResume = statusCode == 206 && resumeFromBytes > 0L
         val appendToTemp = isPartialResume
         val startingBytes = if (appendToTemp) resumeFromBytes else 0L
         if (!appendToTemp && tempFile.exists()) {
@@ -172,6 +181,7 @@ internal actual object DownloadsPlatformDownloader {
         )
         var downloadedBytes = startingBytes
         onProgress(downloadedBytes, totalBytes)
+        var lastProgressAtNanos = System.nanoTime()
 
         response.body().use { input ->
             FileOutputStream(tempFile, appendToTemp).use { output ->
@@ -180,13 +190,21 @@ internal actual object DownloadsPlatformDownloader {
                     currentCoroutineContext().ensureActive()
                     val read = input.read(buffer)
                     if (read <= 0) break
+                    if (freshRangeEndExclusive != null && read > freshRangeEndExclusive - downloadedBytes) {
+                        throw IOException("Download server returned more bytes than its Content-Range")
+                    }
                     output.write(buffer, 0, read)
                     downloadedBytes += read.toLong()
-                    onProgress(downloadedBytes, totalBytes)
+                    val now = System.nanoTime()
+                    if (now - lastProgressAtNanos >= ProgressIntervalNanos) {
+                        lastProgressAtNanos = now
+                        onProgress(downloadedBytes, totalBytes)
+                    }
                 }
                 output.flush()
             }
         }
+        onProgress(downloadedBytes, totalBytes)
 
         // A server that ends the stream early would otherwise leave a truncated file marked as completed.
         if (totalBytes != null && downloadedBytes < totalBytes) {
@@ -234,6 +252,7 @@ private class DesktopDownloadsTaskHandle(
 }
 
 private const val MaxTransientRetries = 10
+private const val ProgressIntervalNanos = 1_000_000_000L
 private const val MaxRetryDelayMs = 30_000L
 
 /** 2s, 4s, 8s, 16s, then capped at 30s. */
@@ -265,6 +284,20 @@ private fun resolveTotalBytes(
     } else {
         normalizedLength
     }
+}
+
+private data class ContentRange(val start: Long, val end: Long, val total: Long?)
+
+private val ContentRangePattern = Regex("""bytes (\d+)-(\d+)/(\d+|\*)""", RegexOption.IGNORE_CASE)
+
+private fun HttpResponse<*>.contentRange(): ContentRange? {
+    val header = headers().firstValue("Content-Range").orElse(null)?.trim() ?: return null
+    val (firstByte, lastByte, totalBytes) = ContentRangePattern.matchEntire(header)?.destructured ?: return null
+    val start = firstByte.toLongOrNull() ?: return null
+    val end = lastByte.toLongOrNull() ?: return null
+    val total = if (totalBytes == "*") null else totalBytes.toLongOrNull() ?: return null
+    if (end < start || (total != null && end >= total)) return null
+    return ContentRange(start, end, total)
 }
 
 private fun parseContentRangeTotal(headerValue: String?): Long? {

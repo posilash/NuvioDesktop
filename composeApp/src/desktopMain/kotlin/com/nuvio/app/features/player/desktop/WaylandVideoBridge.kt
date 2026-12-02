@@ -64,6 +64,8 @@ object WaylandVideoBridge {
          * subtitle visibility, audio languages). Null when unavailable.
          */
         fun property(name: String): String? = null
+        /** An observed property's last pushed value: a cache read, safe per tick. */
+        fun cachedProperty(name: String): String? = null
         fun setProperty(name: String, value: String) {}
 
         /** Map the app's resize mode onto the video's scaling behaviour. */
