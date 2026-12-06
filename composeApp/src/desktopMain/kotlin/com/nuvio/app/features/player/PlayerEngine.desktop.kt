@@ -83,6 +83,7 @@ actual fun PlatformPlayerSurface(
             sourceAudioUrl = sourceAudioUrl,
             sourceHeaders = sourceHeaders,
             externalSubtitles = externalSubtitles,
+            clearKeys = clearKeys,
             modifier = modifier,
             playWhenReady = playWhenReady,
             resizeMode = resizeMode,

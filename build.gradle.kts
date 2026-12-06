@@ -22,7 +22,7 @@ allprojects {
     configurations.all {
         resolutionStrategy.eachDependency {
             if (requested.group == "org.jetbrains.skiko") {
-                useVersion("0.156.0-nuvio1-SNAPSHOT")
+                useVersion("0.156.1-nuvio1-SNAPSHOT")
             }
         }
         // The fat runtime is pinned by a strict constraint and carries the

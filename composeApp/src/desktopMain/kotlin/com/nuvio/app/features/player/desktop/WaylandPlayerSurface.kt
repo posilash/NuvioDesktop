@@ -20,6 +20,12 @@ import androidx.compose.ui.Modifier
 import com.nuvio.app.features.autosync.AutoSyncMpvCoordinator
 import com.nuvio.app.features.autosync.DesktopAutoSyncMpvPlatform
 import com.nuvio.app.features.player.AudioTrack
+import com.nuvio.app.core.ui.AppPresenceState
+import com.nuvio.app.core.ui.PresenceSnapshot
+import com.nuvio.app.features.player.LinuxMediaCommand
+import com.nuvio.app.features.player.LinuxMprisPlayer
+import com.nuvio.app.features.player.clearKeyLavfOptions
+import kotlinx.coroutines.launch
 import com.nuvio.app.features.player.sanitizePlaybackHeaders
 import com.nuvio.app.features.player.PlayerChapter
 import com.nuvio.app.features.player.PlayerMediaInfo
@@ -49,6 +55,7 @@ internal fun WaylandPlayerSurface(
     sourceAudioUrl: String?,
     sourceHeaders: Map<String, String>,
     externalSubtitles: List<com.nuvio.app.features.streams.StreamSubtitle>,
+    clearKeys: String?,
     modifier: Modifier,
     playWhenReady: Boolean,
     resizeMode: PlayerResizeMode,
@@ -111,11 +118,53 @@ internal fun WaylandPlayerSurface(
         onDispose { autoSyncCoordinator.dispose() }
     }
     val controlsState = playerControlsState
+
+    // Stock's full chain (handlePlayerEvent): the raw event first, then the
+    // PlayerControlsAction mapping, then the engine-level fallback. Routing
+    // only the first leg silently dropped every action-mapped button on the
+    // chrome (play/pause, skip, panes...).
+    val dispatchControlsEvent: (String, Double) -> Unit = { type, value ->
+        if (!onPlayerControlsEvent(type, value)) {
+            val action = type.toPlayerControlsAction()
+            if (action != null && !onPlayerControlsAction(action)) {
+                handleWaylandFallbackAction(action, bridge)
+            }
+        }
+    }
+
+    // Media keys and headset buttons over MPRIS, as stock's NativePlayerSurface
+    // does: commands arrive on the D-Bus thread and run on the UI thread.
+    val mprisPlayer = remember {
+        LinuxMprisPlayer(onCommand = { command ->
+            autoSyncScope.launch {
+                val paused = !bridge.snapshot().isPlaying
+                val play = when (command) {
+                    LinuxMediaCommand.Play -> true
+                    LinuxMediaCommand.Pause, LinuxMediaCommand.Stop -> false
+                    LinuxMediaCommand.PlayPause -> null
+                }
+                if (play == null || play == paused) dispatchControlsEvent("keyboardToggle", 0.0)
+            }
+        })
+    }
+    DisposableEffect(mprisPlayer) {
+        mprisPlayer.start()
+        onDispose { mprisPlayer.close() }
+    }
+    LaunchedEffect(mprisPlayer) {
+        AppPresenceState.current.collect { snapshot ->
+            val player = snapshot as? PresenceSnapshot.Player
+            mprisPlayer.setMetadata(player?.title, player?.episodeLabel, player?.posterUrl)
+        }
+    }
     // Read here, in the composable body, so the commit-phase effect below can
     // hand the chrome this session's state in the same breath as open().
     val fullscreenNow = com.nuvio.app.core.ui.isFullscreenActionActive()
 
-    DisposableEffect(sourceUrl) {
+    DisposableEffect(sourceUrl, clearKeys) {
+        // ClearKey keys for FFmpeg's demuxers, as stock passes them; cleared
+        // for a clear stream so the last file's keys do not linger.
+        bridge.setProperty("demuxer-lavf-o", clearKeys?.let(::clearKeyLavfOptions).orEmpty())
         WaylandVideoLog.log("surface: open url=$sourceUrl playWhenReady=$playWhenReady pos=$initialPositionMs")
         bridge.open(
             url = sourceUrl,
@@ -203,6 +252,7 @@ internal fun WaylandPlayerSurface(
             if (snapshot != lastPushed) {
                 lastPushed = snapshot
                 onSnapshot(snapshot)
+                mprisPlayer.setPlaying(snapshot.isPlaying)
             }
             if (s.error != null && s.error != lastError) {
                 lastError = s.error
@@ -281,19 +331,7 @@ internal fun WaylandPlayerSurface(
                         bridge.setVolumeFraction(value.toFloat().coerceDesktopPlayerVolumeLevel())
                     "volumeChangeTemporary" ->
                         bridge.setVolumeFraction(value.toFloat().coerceDesktopPlayerVolumeLevel())
-                    else -> {
-                        // Stock's full chain (handlePlayerEvent): the raw
-                        // event first, then the PlayerControlsAction mapping,
-                        // then the engine-level fallback. Routing only the
-                        // first leg silently dropped every action-mapped
-                        // button on the chrome (play/pause, skip, panes...).
-                        if (!onPlayerControlsEvent(type, value)) {
-                            val action = type.toPlayerControlsAction()
-                            if (action != null && !onPlayerControlsAction(action)) {
-                                handleWaylandFallbackAction(action, bridge)
-                            }
-                        }
-                    }
+                    else -> dispatchControlsEvent(type, value)
                 }
             }
             onDispose { WaylandVideoBridge.onChromeEvent = null }
