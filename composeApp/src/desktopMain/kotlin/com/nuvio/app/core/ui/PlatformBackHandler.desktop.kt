@@ -8,6 +8,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.navigationevent.NavigationEventInfo
 import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
+import com.nuvio.app.controller.RegisterControllerHandler
 
 /**
  * Back from the Wayland host, which feeds it Escape and Backspace that nothing
@@ -29,6 +30,13 @@ actual fun PlatformBackHandler(
     enabled: Boolean,
     onBack: () -> Unit,
 ) {
+    if (enabled) {
+        RegisterControllerHandler(onBack = {
+            onBack()
+            true
+        })
+    }
+
     NavigationBackHandler(
         state = rememberNavigationEventState(NavigationEventInfo.None),
         isBackEnabled = enabled,

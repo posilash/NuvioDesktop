@@ -520,6 +520,11 @@ private class WaylandPlayerController(
 
     override fun setSubtitleDelayMs(delayMs: Int) = bridge.setSubtitleDelayMs(delayMs)
 
+    // Stock reloads the stream with audio disabled; here the core kept the
+    // video when the audio track failed (stop-playback-on-init-failure=no),
+    // so turning audio off is enough.
+    override fun playWithoutAudio() = bridge.selectAudioTrack(-1)
+
     override fun setSubtitleVisible(visible: Boolean) =
         bridge.setProperty("sub-visibility", if (visible) "yes" else "no")
 

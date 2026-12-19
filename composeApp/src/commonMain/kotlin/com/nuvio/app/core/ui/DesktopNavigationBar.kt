@@ -37,6 +37,7 @@ import com.nuvio.app.features.settings.NavBarStyle
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeEffect
 
+internal val DesktopNavLabelExpansion = 64.dp
 private val DesktopNavPillShape = RoundedCornerShape(50)
 private val DesktopNavTopSheenBrush = Brush.verticalGradient(
     listOf(
@@ -107,7 +108,7 @@ internal fun DesktopNavigationBar(
         val density = LocalDensity.current
         val labelRoom = remember(items.map { it.label }, labelStyle, density) {
             val widest = items.maxOf { labelMeasurer.measure(it.label, labelStyle, maxLines = 1).size.width }
-            maxOf(64.dp, with(density) { widest.toDp() } + 12.dp)
+            maxOf(DesktopNavLabelExpansion, with(density) { widest.toDp() } + 12.dp)
         }
         val trackWidth = ((iconSize + 20.dp + labelRoom * labelFraction) * items.size + 8.dp).coerceAtMost(maxWidth)
         JellyNavigationBar(

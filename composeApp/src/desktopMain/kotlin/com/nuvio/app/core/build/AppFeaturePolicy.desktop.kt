@@ -18,10 +18,11 @@ actual object AppFeaturePolicy {
     actual val accountDeletionEnabled: Boolean = false
     actual val personalMediaAddonCopyEnabled: Boolean = false
     actual val p2pEnabled: Boolean = true
-    actual val usenetEnabled: Boolean = false
-    actual val externalPlayerSupported: Boolean = false
+    actual val usenetEnabled: Boolean = true
+    actual val externalPlayerSupported: Boolean = true
     actual val trailerPlaybackMode: TrailerPlaybackMode
         get() = if (isWaylandHost) TrailerPlaybackMode.EXTERNAL else TrailerPlaybackMode.IN_APP
+    actual val youTubeTrailerPlaybackEnabled: Boolean = true
     actual val heroTrailerPlaybackSupported: Boolean
         get() = !isWaylandHost
     actual val inAppUpdaterEnabled: Boolean = true

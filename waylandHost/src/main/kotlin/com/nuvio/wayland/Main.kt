@@ -379,6 +379,10 @@ fun main(args: Array<String>) {
             setOption("force-window", "no")
             setOption("idle", "yes")
             setOption("save-position-on-quit", "no")
+            // Keep the video when an audio track fails to initialise (a
+            // missing ClearKey audio key, say), as stock's bridge does, so the
+            // app can offer to play without audio.
+            setOption("stop-playback-on-init-failure", "no")
             // The chrome's volume slider runs to 200%, so mpv's default ceiling
             // of 100 would silently clamp the boosted half of its range.
             setOption("volume-max", "200")
