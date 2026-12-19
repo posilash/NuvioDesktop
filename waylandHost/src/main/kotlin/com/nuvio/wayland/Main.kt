@@ -291,6 +291,18 @@ fun main(args: Array<String>) {
             if (vkGraphite) presenter.initGraphite()
         }
     }
+    // The video's own wl_surface, below the window: the only thing that ever
+    // goes HDR. See VideoSubsurface.
+    val videoSurface: VideoSubsurface? = if (presenter?.videoSubsurfaceMode == true) {
+        runCatching {
+            VideoSubsurface(
+                org.lwjgl.glfw.GLFWNativeWayland.glfwGetWaylandDisplay(),
+                org.lwjgl.glfw.GLFWNativeWayland.glfwGetWaylandWindow(window),
+            ).also { presenter.attachVideoSurface(org.lwjgl.glfw.GLFWNativeWayland.glfwGetWaylandDisplay(), it.surface.address()) }
+        }.onFailure { println("vk-video-surface: unavailable ($it)") }.getOrNull()
+    } else {
+        null
+    }
 
     // Optional video layer. mpv renders on its own thread, into textures the
     // window context shares, via the render API -- no embedded window, no
@@ -1268,6 +1280,27 @@ fun main(args: Array<String>) {
      * before a new stream, chrome that never composited. Backends differ in how
      * a frame is drawn and presented, and in nothing else.
      */
+    // Where the video surface was last put, in logical pixels.
+    var videoSurfaceRect = IntArray(0)
+    // Set when the surface moved or resized, so the frame is presented again
+    // even if mpv has nothing new.
+    var videoSurfaceStale = true
+
+    fun placeVideoSurface(surface: VideoSubsurface, rect: org.jetbrains.skia.Rect) {
+        val ww = IntArray(1); val wh = IntArray(1)
+        glfwGetWindowSize(window, ww, wh)
+        val scale = if (ww[0] > 0) presenter!!.width.toFloat() / ww[0] else 1f
+        val logical = intArrayOf(
+            Math.round(rect.left / scale), Math.round(rect.top / scale),
+            Math.round(rect.width / scale), Math.round(rect.height / scale),
+        )
+        if (logical.contentEquals(videoSurfaceRect)) return
+        videoSurfaceRect = logical
+        surface.setPosition(logical[0], logical[1])
+        surface.setDestination(logical[2], logical[3])
+        videoSurfaceStale = true
+    }
+
     fun drawGraphiteFrame(presenter: VkPresenter): Boolean {
             var drew = false
             val tDispatch = System.nanoTime()
@@ -1363,7 +1396,7 @@ fun main(args: Array<String>) {
                     presenter.drawUiLayerLatest(canvas)
                     val pv = pendingVideo
                     val pr = pendingRect
-                    if (pv != null && pr != null) {
+                    if (videoSurface == null && pv != null && pr != null) {
                         presenter.drawVideoFrame(
                             canvas = canvas,
                             image = pv.buffer.image,
@@ -1374,12 +1407,46 @@ fun main(args: Array<String>) {
                             dst = pr,
                         )
                     }
-                    presenter.fillBackground(canvas)
+                    // The hole stays transparent so the video surface below
+                    // shows through it; everywhere else gets the black.
+                    val hole = if (videoSurface != null && host?.hasFile == true) host.videoRect else null
+                    if (hole != null && hole[2] > 0f && hole[3] > 0f) {
+                        canvas.save()
+                        canvas.clipRect(
+                            org.jetbrains.skia.Rect.makeXYWH(hole[0], hole[1], hole[2], hole[3]),
+                            org.jetbrains.skia.ClipMode.DIFFERENCE,
+                        )
+                        presenter.fillBackground(canvas)
+                        canvas.restore()
+                    } else {
+                        presenter.fillBackground(canvas)
+                    }
                     chromeLayer?.let { l ->
                         l.update()
                         l.drawInto(canvas, presenter.width, presenter.height)
                     }
-                    presenter.flushGraphite(waitSemaphore = waitSem, signalSemaphore = signalSem)
+                    if (videoSurface != null) {
+                        presenter.flushGraphite(waitSemaphore = 0L, signalSemaphore = 0L)
+                        val frame = pv
+                        if (frame != null && pr != null) {
+                            placeVideoSurface(videoSurface, pr)
+                            if (frame.fresh || videoSurfaceStale) {
+                                videoSurfaceStale = false
+                                presenter.presentVideo(
+                                    image = frame.buffer.image,
+                                    width = frame.buffer.width,
+                                    height = frame.buffer.height,
+                                    waitSemaphore = waitSem,
+                                    signalSemaphore = signalSem,
+                                )
+                            }
+                        } else if (waitSem != 0L || signalSem != 0L) {
+                            // A fresh frame not drawn still owes mpv its handoff.
+                            presenter.presentVideo(0L, 0, 0, waitSem, signalSem)
+                        }
+                    } else {
+                        presenter.flushGraphite(waitSemaphore = waitSem, signalSemaphore = signalSem)
+                    }
                     // Only now is the signal on the queue, so only now may the
                     // buffer go back into mpv's rotation. Ordering matters: the
                     // render thread waits this semaphore on the strength of the
@@ -1529,7 +1596,8 @@ fun main(args: Array<String>) {
         (pipeline as? VkGlDisplayPipeline)?.vk?.let { vp ->
             val m = mpv
             // Not before the surface's offered list is known.
-            if (m != null && presenter != null && presenter.offeredColorSpaces.isNotEmpty()) {
+            val offered = if (videoSurface != null) presenter?.videoOfferedColorSpaces else presenter?.offeredColorSpaces
+            if (m != null && presenter != null && !offered.isNullOrEmpty()) {
                 val prim = m.cachedString("video-params/primaries")
                 val trc = m.cachedString("video-params/gamma")
                 // Keyed on the source, and recomputed only when the source
@@ -1553,7 +1621,7 @@ fun main(args: Array<String>) {
                     val want = if (key == "none") {
                         TargetColorSpace.SDR
                     } else {
-                        TargetColorSpace.forSource(prim, trc, presenter.offeredColorSpaces)
+                        TargetColorSpace.forSource(prim, trc, offered)
                     }
                     if (want != vp.targetColorSpace) {
                         println(
@@ -1561,7 +1629,10 @@ fun main(args: Array<String>) {
                                 "prim=${want.primaries} trc=${want.transfer} vk=${want.vk}",
                         )
                         vp.targetColorSpace = want
-                        presenter.targetColorSpace = want.vk
+                        // With its own surface, only the video changes; the
+                        // window (the UI) never leaves sRGB.
+                        if (videoSurface != null) presenter.videoColorSpace = want.vk
+                        else presenter.targetColorSpace = want.vk
                     }
                 }
             }
