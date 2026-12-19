@@ -513,7 +513,10 @@ class VideoPipelineVk(private val mpv: Mpv) {
     private var drainNanos = 0L
     private var untakenFronts = 0L
 
+    private val publishLog = System.getProperty("nuvio.wayland.videoLog")?.toBoolean() ?: false
+
     private fun notePublish(now: Long) {
+        if (!publishLog) return
         if (lastPublishNs != 0L) {
             val ms = (now - lastPublishNs) / 1e6
             publishBuckets[(ms / 6.06).toInt().coerceIn(0, publishBuckets.size - 1)]++

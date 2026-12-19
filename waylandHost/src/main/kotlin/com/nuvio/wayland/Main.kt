@@ -479,7 +479,7 @@ fun main(args: Array<String>) {
                 videoFrameReady.set(true)
                 // The threaded GL pipeline wakes the loop itself; the others
                 // are window-agnostic, so the wake lives here.
-                if (useVk) glfwPostEmptyEvent()
+                if (useVk || vkGraphite) glfwPostEmptyEvent()
             }
             probe = System.getProperty("nuvio.wayland.probe")?.toBoolean() ?: false
             if (edtSampled) {
@@ -1411,13 +1411,6 @@ fun main(args: Array<String>) {
                             presenter?.uiDrawn ?: -1, gUiNull,
                             presenter?.uiWrapFailed ?: -1, presenter?.uiNoRecorder ?: -1,
                         ),
-                )
-            }
-            if (videoLog) {
-                val pub = uiPipeline?.acquireVkFrame()
-                println(
-                    "[wayland-video] pixels target=${presenter?.sampleTarget()} " +
-                        "uiLayer=${pub?.let { presenter?.sampleImage(it.image, it.width, it.height) }}",
                 )
             }
             gReportNs = System.nanoTime()
