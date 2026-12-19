@@ -171,6 +171,16 @@ fun main(args: Array<String>) {
     // The title is what the user sees in a task switcher, so it is the product
     // name, not the name of this executable.
     val window = glfwCreateWindow(INITIAL_WIDTH, INITIAL_HEIGHT, "Nuvio", NULL, NULL)
+    val waylandClipboard = WaylandClipboard(window)
+    // The UI's frame clock follows the display: a fixed 60 on a 165Hz panel
+    // showed each frame for 2 or 3 refreshes in turn. -Pnuvio.wayland.uiFps
+    // still overrides; the UI only renders when something changed, so this
+    // costs nothing while idle.
+    if (System.getProperty("nuvio.wayland.uiFps") == null) {
+        val refresh = glfwGetVideoMode(glfwGetPrimaryMonitor())?.refreshRate() ?: 0
+        if (refresh > 0) System.setProperty("nuvio.wayland.uiFps", refresh.toString())
+        println("ui: frame clock ${System.getProperty("nuvio.wayland.uiFps") ?: 60}fps")
+    }
     if (window == NULL) {
         glfwTerminate()
         error("glfwCreateWindow failed")
@@ -635,6 +645,9 @@ fun main(args: Array<String>) {
             override val containerSize: androidx.compose.ui.unit.IntSize
                 get() = androidx.compose.ui.unit.IntSize(width, height)
         }
+        // Every layer, dialogs and popups included, takes its clipboard from here.
+        override val clipboard: androidx.compose.ui.platform.Clipboard
+            get() = waylandClipboard.clipboard
     }
 
     // 1.12.10 made the graphics backend pluggable and stopped registering it
@@ -720,7 +733,12 @@ fun main(args: Array<String>) {
             }
             println("content: player smoke harness")
         } else {
-            scene.setContent { com.nuvio.app.App() }
+            scene.setContent {
+                @Suppress("DEPRECATION")
+                androidx.compose.runtime.CompositionLocalProvider(
+                    androidx.compose.ui.platform.LocalClipboardManager provides waylandClipboard.manager,
+                ) { com.nuvio.app.App() }
+            }
             println("content: real Nuvio app")
         }
     } else {
@@ -2004,6 +2022,7 @@ fun main(args: Array<String>) {
             // invalidations do not wake GLFW, hence the timeout rather than an
             // indefinite wait.
             if (presented) glfwPollEvents() else glfwWaitEventsTimeout(0.004)
+            waylandClipboard.drain()
             applyFullscreenRequests()
             applyCursor()
             val afterPoll = System.nanoTime()

@@ -281,16 +281,18 @@ class InputRouter(
         }
     }
 
-    private fun Int.toComposeModifiers(): PointerKeyboardModifiers {
-        // Bit layout matches java.awt.event.InputEvent's extended modifiers,
-        // which is what Compose's desktop implementation reads.
-        var m = 0
-        if (this and GLFW_MOD_SHIFT != 0) m = m or (1 shl 6)
-        if (this and GLFW_MOD_CONTROL != 0) m = m or (1 shl 7)
-        if (this and GLFW_MOD_ALT != 0) m = m or (1 shl 9)
-        if (this and GLFW_MOD_SUPER != 0) m = m or (1 shl 8)
-        return PointerKeyboardModifiers(m)
-    }
+    // Through Compose's own constructor, never hand-packed bits: 1.13 moved
+    // the layout off AWT's extended modifiers (Ctrl went from 128 to 1), and
+    // the hand-packed values silently became Caps/Num/Scroll Lock -- every
+    // Ctrl and Shift shortcut, paste included, stopped working.
+    private fun Int.toComposeModifiers(): PointerKeyboardModifiers = PointerKeyboardModifiers(
+        isCtrlPressed = this and GLFW_MOD_CONTROL != 0,
+        isMetaPressed = this and GLFW_MOD_SUPER != 0,
+        isAltPressed = this and GLFW_MOD_ALT != 0,
+        isShiftPressed = this and GLFW_MOD_SHIFT != 0,
+        isCapsLockOn = this and GLFW_MOD_CAPS_LOCK != 0,
+        isNumLockOn = this and GLFW_MOD_NUM_LOCK != 0,
+    )
 
     /**
      * GLFW key code to AWT virtual key. Compose's desktop [Key] values are
