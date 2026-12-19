@@ -296,6 +296,7 @@ fun main(args: Array<String>) {
         java.awt.EventQueue.invokeAndWait {
             val fw = IntArray(1); val fh = IntArray(1)
             glfwGetFramebufferSize(window, fw, fh)
+            presenter.glTarget = !vkGraphite
             presenter.init(maxOf(fw[0], 1), maxOf(fh[0], 1))
             GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, presenter.fbo)
             if (vkGraphite) presenter.initGraphite()

@@ -694,10 +694,19 @@ class VkPresenter(private val window: Long) {
         error("no memory type for $typeBits/$wanted")
     }
 
+    /**
+     * Whether the frame is drawn by GL into an exported target. Graphite draws
+     * on this device directly and needs only the size; building the target
+     * anyway made the driver map the export into GL on every resize, which is
+     * what logged NVRM "can't update VA space for mapping".
+     */
+    var glTarget = true
+
     /** The image GL draws into, exported and imported as a texture + FBO. */
     private fun createTarget(width: Int, height: Int) {
         targetWidth = width
         targetHeight = height
+        if (!glTarget) return
         var memoryFd = -1
         var glDoneFd = -1
         var vkDoneFd = -1
