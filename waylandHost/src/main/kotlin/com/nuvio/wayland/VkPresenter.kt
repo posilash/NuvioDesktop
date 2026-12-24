@@ -3,12 +3,6 @@ package com.nuvio.wayland
 import com.nuvio.wayland.wpe.WpeChrome
 import org.lwjgl.glfw.GLFWVulkan.glfwCreateWindowSurface
 import org.lwjgl.glfw.GLFWVulkan.glfwGetRequiredInstanceExtensions
-import org.lwjgl.opengl.EXTMemoryObject
-import org.lwjgl.opengl.EXTMemoryObjectFD
-import org.lwjgl.opengl.EXTSemaphore
-import org.lwjgl.opengl.EXTSemaphoreFD
-import org.lwjgl.opengl.GL11
-import org.lwjgl.opengl.GL30
 import org.lwjgl.system.MemoryStack.stackPush
 import org.lwjgl.system.MemoryUtil.NULL
 import org.lwjgl.vulkan.KHRExternalMemoryFd
@@ -28,8 +22,6 @@ import org.lwjgl.vulkan.EXTExternalMemoryDmaBuf
 import org.lwjgl.vulkan.EXTImageDrmFormatModifier
 import org.lwjgl.vulkan.EXTQueueFamilyForeign
 import org.lwjgl.vulkan.VkDeviceQueueCreateInfo
-import org.lwjgl.vulkan.VkExportMemoryAllocateInfo
-import org.lwjgl.vulkan.VkExportSemaphoreCreateInfo
 import org.lwjgl.vulkan.VkExtensionProperties
 import org.lwjgl.vulkan.VkExternalMemoryImageCreateInfo
 import org.lwjgl.vulkan.VkFenceCreateInfo
@@ -40,7 +32,6 @@ import org.lwjgl.vulkan.VkInstance
 import org.lwjgl.vulkan.VkInstanceCreateInfo
 import org.lwjgl.vulkan.VkMemoryAllocateInfo
 import org.lwjgl.vulkan.VkMemoryDedicatedAllocateInfo
-import org.lwjgl.vulkan.VkMemoryGetFdInfoKHR
 import org.lwjgl.vulkan.VkMemoryRequirements
 import org.lwjgl.vulkan.VkPhysicalDevice
 import org.lwjgl.vulkan.VkPhysicalDeviceMemoryProperties
@@ -49,7 +40,6 @@ import org.lwjgl.vulkan.VkPresentInfoKHR
 import org.lwjgl.vulkan.VkQueue
 import org.lwjgl.vulkan.VkQueueFamilyProperties
 import org.lwjgl.vulkan.VkSemaphoreCreateInfo
-import org.lwjgl.vulkan.VkSemaphoreGetFdInfoKHR
 import org.lwjgl.vulkan.VkSubmitInfo
 import org.lwjgl.vulkan.VkSurfaceCapabilitiesKHR
 import org.lwjgl.vulkan.VkSurfaceFormatKHR
@@ -58,26 +48,18 @@ import org.jetbrains.skia.gpu.graphite.wrapBackendTexture
 import java.nio.ByteBuffer
 
 /**
- * Presents through a Vulkan swapchain while Compose keeps rendering with GL.
+ * Owns the Vulkan device, the window's swapchain and Skia's Graphite context.
  *
- * Skia has no Vulkan backend on Linux -- DirectContext offers makeGL, makeMetal
- * and makeDirect3D, and the only Skiko redrawer here is LinuxOpenGLRedrawer --
- * so the scene cannot be drawn with Vulkan. It does not have to be: the window
- * is created with no client API, this owns the surface, and GL renders into an
- * exportable VkImage imported as a texture. Same interop as [VideoPipelineVk],
- * pointed the other way.
- *
- * The blit into the swapchain image is the one copy this costs. Swapchain
- * images are the driver's, created without external-memory handle types, so
- * they cannot be imported into GL and drawn into directly.
- *
- * A prototype: FIFO only, one frame in flight, and it waits out the previous
- * submit before recording the next.
+ * One device carries everything: mpv renders on it ([sharedDevice]), the
+ * scene and the web chrome are drawn with Graphite on it, and the video gets
+ * its own swapchain on a subsurface ([attachVideoSurface]). Nothing crosses to
+ * another API.
  */
 class VkPresenter(private val window: Long) {
 
     companion object {
-        // Everything GL needs to see the target image and to order against it.
+        // The external-memory pair is mpv's: its zero-copy nvdec interop
+        // refuses to load unless the device has both enabled.
         private val DEVICE_EXTENSIONS = listOf(
             KHRSwapchain.VK_KHR_SWAPCHAIN_EXTENSION_NAME,
             KHRExternalMemoryFd.VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
@@ -86,17 +68,14 @@ class VkPresenter(private val window: Long) {
 
         /**
          * Wanted, not required: importing the web chrome's dmabuf needs all
-         * three, and a device without them simply keeps the chrome on its GL
-         * path. Nothing here may assume a particular GPU.
+         * three, and a device without them cannot show the chrome. Nothing
+         * here may assume a particular GPU.
          */
         private val DMABUF_EXTENSIONS = listOf(
             EXTExternalMemoryDmaBuf.VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
             EXTImageDrmFormatModifier.VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
             EXTQueueFamilyForeign.VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
         )
-
-        /** GL_EXT_semaphore layout tokens; LWJGL exposes only some of these. */
-        private const val GL_LAYOUT_TRANSFER_SRC_EXT = 0x9592
     }
 
     // mpv, through libplacebo, will not create a render context on a device
@@ -228,23 +207,12 @@ class VkPresenter(private val window: Long) {
     // VUID-vkQueueSubmit-pSignalSemaphores-00067, and undefined behaviour after.
     private var renderFinished = LongArray(0)
 
-    // Target: what GL draws into, what Vulkan blits from.
-    private var targetImage = VK_NULL_HANDLE
-    private var targetMemory = VK_NULL_HANDLE
+    // The frame's size: the swapchain's extent.
     private var targetWidth = 0
     private var targetHeight = 0
-    private var glDoneSem = VK_NULL_HANDLE // GL signals, Vulkan waits
-    private var vkDoneSem = VK_NULL_HANDLE // Vulkan signals, GL waits
-
-    private var glMemoryObject = 0
-    private var glTexture = 0
-    private var glFramebuffer = 0
-    private var glGlDoneSem = 0
-    private var glVkDoneSem = 0
     private var everSubmitted = false
 
-    // Skia on Vulkan, sharing this device: the scene is recorded straight into
-    // the acquired swapchain image, so nothing crosses to GL.
+    // Skia on Vulkan, sharing this device.
     private var graphiteContext: org.jetbrains.skia.gpu.graphite.GraphiteContext? = null
     private var recorder: org.jetbrains.skia.gpu.graphite.Recorder? = null
     private var frameSurface: org.jetbrains.skia.Surface? = null
@@ -266,9 +234,6 @@ class VkPresenter(private val window: Long) {
 
     private val videoLog = System.getProperty("nuvio.wayland.videoLog")?.toBoolean() == true
 
-    /** Diagnostic: skip the blit and present a flat colour. */
-    private val clearOnly = System.getProperty("nuvio.wayland.vkClear")?.toBoolean() == true
-
     /** Raw handles, for a Skia Vulkan context sharing this device. */
     val instanceHandle: Long get() = instance.address()
     val physicalDeviceHandle: Long get() = physicalDevice.address()
@@ -276,16 +241,12 @@ class VkPresenter(private val window: Long) {
     val queueHandle: Long get() = queue.address()
     val graphicsQueueIndex: Int get() = queueFamily
 
-    /** The framebuffer the frame must be rendered into. */
-    val fbo: Int get() = glFramebuffer
-
-    /** Size of that framebuffer. The surface decides it, not GLFW: a window
-     *  with no client API has no framebuffer for GLFW to report. */
+    /** Size of the frame. The surface decides it, not GLFW: a window with no
+     *  client API has no framebuffer for GLFW to report. */
     val width: Int get() = targetWidth
     val height: Int get() = targetHeight
 
-    /** Bumped whenever [fbo] becomes a different framebuffer, so the consumer
-     *  knows to rewrap it. */
+    /** Bumped whenever the swapchain is rebuilt, so the host re-lays out. */
     var generation = 0
         private set
 
@@ -300,7 +261,8 @@ class VkPresenter(private val window: Long) {
         createSwapchain(width, height)
         // Match the swapchain, not the request: the surface's extent is the
         // only size that presents without scaling.
-        createTarget(swapWidth, swapHeight)
+        targetWidth = swapWidth
+        targetHeight = swapHeight
         val modeName = when (presentMode) {
             KHRSurface.VK_PRESENT_MODE_IMMEDIATE_KHR -> "IMMEDIATE"
             KHRSurface.VK_PRESENT_MODE_MAILBOX_KHR -> "MAILBOX"
@@ -382,7 +344,7 @@ class VkPresenter(private val window: Long) {
                     println(
                         "vk-dmabuf: $deviceName lacks " +
                             DMABUF_EXTENSIONS.filterNot { it in available }.joinToString() +
-                            " -- the chrome stays on GL",
+                            " -- the player controls cannot be shown",
                     )
                 }
             } finally {
@@ -694,282 +656,7 @@ class VkPresenter(private val window: Long) {
         error("no memory type for $typeBits/$wanted")
     }
 
-    /**
-     * Whether the frame is drawn by GL into an exported target. Graphite draws
-     * on this device directly and needs only the size; building the target
-     * anyway made the driver map the export into GL on every resize, which is
-     * what logged NVRM "can't update VA space for mapping".
-     */
-    var glTarget = true
-
-    /** The image GL draws into, exported and imported as a texture + FBO. */
-    private fun createTarget(width: Int, height: Int) {
-        targetWidth = width
-        targetHeight = height
-        if (!glTarget) return
-        var memoryFd = -1
-        var glDoneFd = -1
-        var vkDoneFd = -1
-        var allocationSize = 0L
-        stackPush().use { s ->
-            val ext = VkExternalMemoryImageCreateInfo.calloc(s)
-                .sType(VK11.VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO)
-                .handleTypes(VK11.VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)
-            val ici = VkImageCreateInfo.calloc(s)
-                .sType(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO)
-                .pNext(ext.address())
-                .imageType(VK_IMAGE_TYPE_2D)
-                .format(VK_FORMAT_R8G8B8A8_UNORM)
-                .mipLevels(1)
-                .arrayLayers(1)
-                .samples(VK_SAMPLE_COUNT_1_BIT)
-                .tiling(VK_IMAGE_TILING_OPTIMAL)
-                .usage(VK_IMAGE_USAGE_TRANSFER_SRC_BIT or VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
-                .sharingMode(VK_SHARING_MODE_EXCLUSIVE)
-                .initialLayout(VK_IMAGE_LAYOUT_UNDEFINED)
-            ici.extent().width(width).height(height).depth(1)
-            val pl = s.mallocLong(1)
-            check(vkCreateImage(device, ici, null, pl), "vkCreateImage(target)")
-            targetImage = pl.get(0)
-
-            val mr = VkMemoryRequirements.calloc(s)
-            vkGetImageMemoryRequirements(device, targetImage, mr)
-            val dedicated = VkMemoryDedicatedAllocateInfo.calloc(s)
-                .sType(VK11.VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO)
-                .image(targetImage)
-            val export = VkExportMemoryAllocateInfo.calloc(s)
-                .sType(VK11.VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO)
-                .pNext(dedicated.address())
-                .handleTypes(VK11.VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)
-            val ai = VkMemoryAllocateInfo.calloc(s)
-                .sType(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
-                .pNext(export.address())
-                .allocationSize(mr.size())
-                .memoryTypeIndex(findMemoryType(mr.memoryTypeBits(), VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
-            check(vkAllocateMemory(device, ai, null, pl), "vkAllocateMemory(target)")
-            targetMemory = pl.get(0)
-            allocationSize = mr.size()
-            check(vkBindImageMemory(device, targetImage, targetMemory, 0), "vkBindImageMemory(target)")
-
-            val pFd = s.mallocInt(1)
-            val mgfi = VkMemoryGetFdInfoKHR.calloc(s)
-                .sType(KHRExternalMemoryFd.VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR)
-                .memory(targetMemory)
-                .handleType(VK11.VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)
-            check(KHRExternalMemoryFd.vkGetMemoryFdKHR(device, mgfi, pFd), "vkGetMemoryFdKHR")
-            memoryFd = pFd.get(0)
-
-            val sExport = VkExportSemaphoreCreateInfo.calloc(s)
-                .sType(VK11.VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO)
-                .handleTypes(VK11.VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT)
-            val sci = VkSemaphoreCreateInfo.calloc(s)
-                .sType(VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO)
-                .pNext(sExport.address())
-            check(vkCreateSemaphore(device, sci, null, pl), "vkCreateSemaphore(glDone)")
-            glDoneSem = pl.get(0)
-            check(vkCreateSemaphore(device, sci, null, pl), "vkCreateSemaphore(vkDone)")
-            vkDoneSem = pl.get(0)
-
-            val sgfi = VkSemaphoreGetFdInfoKHR.calloc(s)
-                .sType(KHRExternalSemaphoreFd.VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR)
-                .handleType(VK11.VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT)
-            sgfi.semaphore(glDoneSem)
-            check(KHRExternalSemaphoreFd.vkGetSemaphoreFdKHR(device, sgfi, pFd), "vkGetSemaphoreFdKHR(glDone)")
-            glDoneFd = pFd.get(0)
-            sgfi.semaphore(vkDoneSem)
-            check(KHRExternalSemaphoreFd.vkGetSemaphoreFdKHR(device, sgfi, pFd), "vkGetSemaphoreFdKHR(vkDone)")
-            vkDoneFd = pFd.get(0)
-        }
-
-        // GL side. The fds are consumed by the driver on import.
-        glMemoryObject = EXTMemoryObject.glCreateMemoryObjectsEXT()
-        EXTMemoryObjectFD.glImportMemoryFdEXT(
-            glMemoryObject, allocationSize, EXTMemoryObjectFD.GL_HANDLE_TYPE_OPAQUE_FD_EXT, memoryFd,
-        )
-        glTexture = GL11.glGenTextures()
-        GL11.glBindTexture(GL11.GL_TEXTURE_2D, glTexture)
-        GL11.glTexParameteri(
-            GL11.GL_TEXTURE_2D, EXTMemoryObject.GL_TEXTURE_TILING_EXT, EXTMemoryObject.GL_OPTIMAL_TILING_EXT,
-        )
-        EXTMemoryObject.glTexStorageMem2DEXT(
-            GL11.GL_TEXTURE_2D, 1, GL11.GL_RGBA8, width, height, glMemoryObject, 0L,
-        )
-        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_LINEAR)
-        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR)
-        GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0)
-
-        glFramebuffer = GL30.glGenFramebuffers()
-        GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, glFramebuffer)
-        GL30.glFramebufferTexture2D(
-            GL30.GL_FRAMEBUFFER, GL30.GL_COLOR_ATTACHMENT0, GL11.GL_TEXTURE_2D, glTexture, 0,
-        )
-        val status = GL30.glCheckFramebufferStatus(GL30.GL_FRAMEBUFFER)
-        check(status == GL30.GL_FRAMEBUFFER_COMPLETE) { "target FBO incomplete: $status" }
-
-        glGlDoneSem = EXTSemaphore.glGenSemaphoresEXT()
-        EXTSemaphoreFD.glImportSemaphoreFdEXT(glGlDoneSem, EXTSemaphoreFD.GL_HANDLE_TYPE_OPAQUE_FD_EXT, glDoneFd)
-        glVkDoneSem = EXTSemaphore.glGenSemaphoresEXT()
-        EXTSemaphoreFD.glImportSemaphoreFdEXT(glVkDoneSem, EXTSemaphoreFD.GL_HANDLE_TYPE_OPAQUE_FD_EXT, vkDoneFd)
-    }
-
-    /**
-     * Hand the frame GL has just drawn to the compositor. Called with the GL
-     * context current, having rendered into [fbo].
-     */
-    fun present() {
-        val cb = cmdBuf ?: return
-        // Poll rather than wait to be told: see windowSize().
-        val (ww, wh) = windowSize()
-        if (ww > 0 && wh > 0 && (ww != swapWidth || wh != swapHeight)) {
-            rebuild()
-            return
-        }
-        stackPush().use { s ->
-            if (everSubmitted) {
-                vkWaitForFences(device, submitFence, true, Long.MAX_VALUE)
-            }
-
-            val pi = s.mallocInt(1)
-            // Acquire BEFORE signalling anything GL-side. A GL semaphore signal
-            // with no matching wait desynchronises the pair for good, and the
-            // next wait then blocks forever -- so nothing may be signalled on a
-            // path that can still bail out.
-            val acquired = KHRSwapchain.vkAcquireNextImageKHR(
-                device, swapchain, Long.MAX_VALUE, imageAvailable, VK_NULL_HANDLE, pi,
-            )
-            if (acquired == KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR ||
-                acquired == KHRSwapchain.VK_SUBOPTIMAL_KHR
-            ) {
-                rebuild()
-                return
-            }
-            check(acquired, "vkAcquireNextImageKHR")
-            vkResetFences(device, submitFence)
-
-
-            // Committed now: order the blit after GL's drawing and leave the
-            // image in the layout the blit wants.
-            EXTSemaphore.glSignalSemaphoreEXT(
-                glGlDoneSem, IntArray(0), intArrayOf(glTexture), intArrayOf(GL_LAYOUT_TRANSFER_SRC_EXT),
-            )
-            GL11.glFlush()
-            val image = swapImages[pi.get(0)]
-
-            vkResetCommandBuffer(cb, 0)
-            val bi = VkCommandBufferBeginInfo.calloc(s)
-                .sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)
-                .flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)
-            check(vkBeginCommandBuffer(cb, bi), "vkBeginCommandBuffer")
-
-            val toDst = VkImageMemoryBarrier.calloc(1, s)
-            toDst.get(0)
-                .sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER)
-                .oldLayout(VK_IMAGE_LAYOUT_UNDEFINED)
-                .newLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
-                .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
-                .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
-                .image(image)
-                .srcAccessMask(0)
-                .dstAccessMask(VK_ACCESS_TRANSFER_WRITE_BIT)
-                .subresourceRange {
-                    it.aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).baseMipLevel(0)
-                        .levelCount(1).baseArrayLayer(0).layerCount(1)
-                }
-            vkCmdPipelineBarrier(
-                cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                0, null, null, toDst,
-            )
-
-            // GL's framebuffer origin is bottom-left and Vulkan's is top-left,
-            // so the source rows are read in reverse.
-            val blit = VkImageBlit.calloc(1, s)
-            blit.get(0).apply {
-                srcSubresource {
-                    it.aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1)
-                }
-                dstSubresource {
-                    it.aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1)
-                }
-                srcOffsets(0).set(0, targetHeight, 0)
-                srcOffsets(1).set(targetWidth, 0, 1)
-                dstOffsets(0).set(0, 0, 0)
-                dstOffsets(1).set(swapWidth, swapHeight, 1)
-            }
-            if (clearOnly) {
-                // Diagnostic: present a colour Vulkan produces itself, so a
-                // black window means the presentation is at fault rather than
-                // anything GL handed over.
-                val cc = org.lwjgl.vulkan.VkClearColorValue.calloc(s)
-                cc.float32(0, 1.0f).float32(1, 0.0f).float32(2, 1.0f).float32(3, 1.0f)
-                val range = org.lwjgl.vulkan.VkImageSubresourceRange.calloc(1, s)
-                range.get(0).aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
-                    .baseMipLevel(0).levelCount(1).baseArrayLayer(0).layerCount(1)
-                vkCmdClearColorImage(cb, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, cc, range)
-            } else {
-                vkCmdBlitImage(
-                    cb, targetImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, blit, VK_FILTER_LINEAR,
-                )
-            }
-
-            val toPresent = VkImageMemoryBarrier.calloc(1, s)
-            toPresent.get(0)
-                .sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER)
-                .oldLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
-                .newLayout(KHRSwapchain.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)
-                .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
-                .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
-                .image(image)
-                .srcAccessMask(VK_ACCESS_TRANSFER_WRITE_BIT)
-                .dstAccessMask(0)
-                .subresourceRange {
-                    it.aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).baseMipLevel(0)
-                        .levelCount(1).baseArrayLayer(0).layerCount(1)
-                }
-            vkCmdPipelineBarrier(
-                cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                0, null, null, toPresent,
-            )
-            check(vkEndCommandBuffer(cb), "vkEndCommandBuffer")
-
-            val si = VkSubmitInfo.calloc(s)
-                .sType(VK_STRUCTURE_TYPE_SUBMIT_INFO)
-                .waitSemaphoreCount(2)
-                .pWaitSemaphores(s.longs(glDoneSem, imageAvailable))
-                .pWaitDstStageMask(s.ints(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT))
-                .pCommandBuffers(s.pointers(cb))
-                .pSignalSemaphores(s.longs(renderFinished[pi.get(0)], vkDoneSem))
-            check(vkQueueSubmit(queue, si, submitFence), "vkQueueSubmit")
-            everSubmitted = true
-
-            val present = VkPresentInfoKHR.calloc(s)
-                .sType(KHRSwapchain.VK_STRUCTURE_TYPE_PRESENT_INFO_KHR)
-                .pWaitSemaphores(s.longs(renderFinished[pi.get(0)]))
-                .swapchainCount(1)
-                .pSwapchains(s.longs(swapchain))
-                .pImageIndices(s.ints(pi.get(0)))
-            val r = KHRSwapchain.vkQueuePresentKHR(queue, present)
-            val stale = r == KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR || r == KHRSwapchain.VK_SUBOPTIMAL_KHR
-            if (!stale) check(r, "vkQueuePresentKHR")
-
-            // The submit signalled vkDone, so this wait has its partner and GL
-            // will not draw into the image before the blit has read it. Skip it
-            // when rebuilding: that replaces the semaphore with a fresh one
-            // nothing has signalled, and waiting on that never returns.
-            if (stale) rebuild() else {
-                EXTSemaphore.glWaitSemaphoreEXT(
-                    glVkDoneSem, IntArray(0), intArrayOf(glTexture), intArrayOf(GL_LAYOUT_TRANSFER_SRC_EXT),
-                )
-            }
-        }
-    }
-
-    /**
-     * Rebuild against the surface's current size. Called when the swapchain
-     * reports itself out of date, which is the only reliable notice of a resize
-     * here: the window has no framebuffer for GLFW to measure.
-     */
-    // The UI layer: what UiPipeline's published texture is on the GL path.
+    // The UI layer: the copy of UiPipeline's newest published buffer.
     //
     // Drawing the scene straight into the present target meant paying for it on
     // every present -- measured at 9-29ms of Compose per frame, which dropped
@@ -1339,8 +1026,7 @@ class VkPresenter(private val window: Long) {
         if (gTargetMemory != VK_NULL_HANDLE) { vkFreeMemory(device, gTargetMemory, null); gTargetMemory = VK_NULL_HANDLE }
     }
 
-    // One wrap per buffer, not per frame -- keyed by generation, exactly as
-    // VkGlDisplayPipeline keys its GL imports. Keying on the VkImage handle
+    // One wrap per buffer, not per frame -- keyed by generation. Keying on the VkImage handle
     // instead is a trap: a resize makes mpv free its buffers and allocate new
     // ones, the driver hands back the same handles, and the wrap that looks
     // like a cache hit is a Skia image over destroyed memory. That is a device
@@ -1374,11 +1060,9 @@ class VkPresenter(private val window: Long) {
     /**
      * Import a WPE dmabuf as a sampleable VkImage and wrap it for Skia.
      *
-     * The GL path gets here with glEGLImageTargetTexture2DOES; with no GL
-     * context on this path the same buffer has to arrive as a dmabuf, which is
-     * what EGL_MESA_image_dma_buf_export produces and
-     * VK_EXT_external_memory_dma_buf consumes. Still zero-copy: nothing is read
-     * back or uploaded, the page's own buffer is sampled where it lies.
+     * The buffer arrives as a dmabuf, which is what EGL_MESA_image_dma_buf_export
+     * produces and VK_EXT_external_memory_dma_buf consumes. Zero-copy: nothing
+     * is read back or uploaded, the page's own buffer is sampled where it lies.
      *
      * The fd is consumed on success -- importing transfers ownership -- and
      * closed by the caller on failure.
@@ -1807,8 +1491,8 @@ class VkPresenter(private val window: Long) {
         // DST_OVER, and drawn after the scene: the player screen punches its
         // hole with BlendMode.CLEAR, so the video's place on the canvas is
         // exactly the transparent part. Drawing it first instead -- with the
-        // scene on the same canvas rather than its own layer, as on GL -- means
-        // the hole punch erases the video that was just drawn, which is why
+        // scene on the same canvas rather than its own layer -- means the hole
+        // punch erases the video that was just drawn, which is why
         // this path showed audio and a black rectangle.
         canvas.drawImageRect(
             wrapped,
@@ -2270,11 +1954,15 @@ class VkPresenter(private val window: Long) {
         return w[0] to h[0]
     }
 
+    /**
+     * Rebuild against the surface's current size. Called when the swapchain
+     * reports itself out of date, which is the only reliable notice of a resize
+     * here: the window has no framebuffer for GLFW to measure.
+     */
     fun rebuild() {
         val (ww, wh) = windowSize()
         if (ww <= 0 || wh <= 0) return
         vkDeviceWaitIdle(device)
-        destroyTarget()
         for (sem in renderFinished) vkDestroySemaphore(device, sem, null)
         renderFinished = LongArray(0)
         // Hand the old one over rather than destroying it first: starting
@@ -2286,23 +1974,11 @@ class VkPresenter(private val window: Long) {
         if (retiring != VK_NULL_HANDLE) {
             KHRSwapchain.vkDestroySwapchainKHR(device, retiring, null)
         }
-        // The target matches the swapchain, so the blit is 1:1 and the scene is
-        // laid out at the size actually being presented.
-        createTarget(swapWidth, swapHeight)
+        // The scene is laid out at the size actually being presented.
+        targetWidth = swapWidth
+        targetHeight = swapHeight
         everSubmitted = false
         generation++
-    }
-
-    private fun destroyTarget() {
-        if (glFramebuffer != 0) { GL30.glDeleteFramebuffers(glFramebuffer); glFramebuffer = 0 }
-        if (glTexture != 0) { GL11.glDeleteTextures(glTexture); glTexture = 0 }
-        if (glMemoryObject != 0) { EXTMemoryObject.glDeleteMemoryObjectsEXT(glMemoryObject); glMemoryObject = 0 }
-        if (glGlDoneSem != 0) { EXTSemaphore.glDeleteSemaphoresEXT(glGlDoneSem); glGlDoneSem = 0 }
-        if (glVkDoneSem != 0) { EXTSemaphore.glDeleteSemaphoresEXT(glVkDoneSem); glVkDoneSem = 0 }
-        if (glDoneSem != VK_NULL_HANDLE) { vkDestroySemaphore(device, glDoneSem, null); glDoneSem = VK_NULL_HANDLE }
-        if (vkDoneSem != VK_NULL_HANDLE) { vkDestroySemaphore(device, vkDoneSem, null); vkDoneSem = VK_NULL_HANDLE }
-        if (targetImage != VK_NULL_HANDLE) { vkDestroyImage(device, targetImage, null); targetImage = VK_NULL_HANDLE }
-        if (targetMemory != VK_NULL_HANDLE) { vkFreeMemory(device, targetMemory, null); targetMemory = VK_NULL_HANDLE }
     }
 
     /**
@@ -2363,7 +2039,6 @@ class VkPresenter(private val window: Long) {
             }
         }.onFailure { it.printStackTrace() }
         vkDeviceWaitIdle(device)
-        destroyTarget()
         if (swapchain != VK_NULL_HANDLE) KHRSwapchain.vkDestroySwapchainKHR(device, swapchain, null)
         if (submitFence != VK_NULL_HANDLE) vkDestroyFence(device, submitFence, null)
         if (imageAvailable != VK_NULL_HANDLE) vkDestroySemaphore(device, imageAvailable, null)

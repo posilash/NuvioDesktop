@@ -3,113 +3,69 @@ package com.nuvio.wayland
 import java.lang.foreign.FunctionDescriptor
 import java.lang.foreign.Linker
 import java.lang.foreign.ValueLayout
-import java.nio.ByteBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.locks.LockSupport
 import org.lwjgl.system.MemoryStack.stackPush
-import org.lwjgl.vulkan.KHRExternalMemoryFd
-import org.lwjgl.vulkan.KHRExternalMemoryFd.vkGetMemoryFdKHR
-import org.lwjgl.vulkan.KHRExternalSemaphoreFd
-import org.lwjgl.vulkan.KHRExternalSemaphoreFd.vkGetSemaphoreFdKHR
 import org.lwjgl.vulkan.VK
 import org.lwjgl.vulkan.VK10.*
 import org.lwjgl.vulkan.VK11
-import org.lwjgl.vulkan.VK12
-import org.lwjgl.vulkan.VK13
-import org.lwjgl.vulkan.VkApplicationInfo
 import org.lwjgl.vulkan.VkDevice
-import org.lwjgl.vulkan.VkDeviceCreateInfo
-import org.lwjgl.vulkan.VkDeviceQueueCreateInfo
-import org.lwjgl.vulkan.VkExportMemoryAllocateInfo
-import org.lwjgl.vulkan.VkExportSemaphoreCreateInfo
-import org.lwjgl.vulkan.VkExtensionProperties
-import org.lwjgl.vulkan.VkExternalMemoryImageCreateInfo
 import org.lwjgl.vulkan.VkFenceCreateInfo
 import org.lwjgl.vulkan.VkFormatProperties
 import org.lwjgl.vulkan.VkImageCreateInfo
 import org.lwjgl.vulkan.VkInstance
-import org.lwjgl.vulkan.VkInstanceCreateInfo
 import org.lwjgl.vulkan.VkMemoryAllocateInfo
 import org.lwjgl.vulkan.VkMemoryDedicatedAllocateInfo
-import org.lwjgl.vulkan.VkMemoryGetFdInfoKHR
 import org.lwjgl.vulkan.VkMemoryRequirements
 import org.lwjgl.vulkan.VkPhysicalDevice
-import org.lwjgl.vulkan.VkPhysicalDeviceFeatures2
 import org.lwjgl.vulkan.VkPhysicalDeviceMemoryProperties
 import org.lwjgl.vulkan.VkPhysicalDeviceProperties
-import org.lwjgl.vulkan.VkPhysicalDeviceVulkan11Features
-import org.lwjgl.vulkan.VkPhysicalDeviceVulkan12Features
-import org.lwjgl.vulkan.VkPhysicalDeviceVulkan13Features
 import org.lwjgl.vulkan.VkQueue
-import org.lwjgl.vulkan.VkQueueFamilyProperties
 import org.lwjgl.vulkan.VkSemaphoreCreateInfo
-import org.lwjgl.vulkan.VkSemaphoreGetFdInfoKHR
 import org.lwjgl.vulkan.VkSubmitInfo
 
 /**
- * The Vulkan sibling of [VideoPipeline]: a dedicated thread that owns a
- * VkDevice and an mpv "vulkan" render context, and renders each frame into an
- * exportable VkImage.
+ * mpv's video thread: an mpv "vulkan" render context on the presenter's own
+ * VkDevice, rendering each frame into a VkImage the presenter then draws or
+ * presents directly.
  *
- * Same pacing contract as the GL pipeline -- mpv_render_context_render blocks
- * until the frame's presentation time, so it must own its thread -- but the
- * handoff to the consumer is different in kind, not just API. GL textures were
- * shared through a share group; VkImages are shared through the kernel: every
- * buffer's device memory and its render-done semaphore are exported as opaque
- * fds (VK_KHR_external_memory_fd / VK_KHR_external_semaphore_fd), which a GL
- * consumer imports once per allocation via GL_EXT_memory_object_fd /
- * GL_EXT_semaphore_fd and then treats like any other texture. The cross-API
- * fence-wait equivalent is glWaitSemaphoreEXT on the imported semaphore, which
- * needs the image's layout -- that is why [Buffer.outLayout] (what mpv left
- * the image in) is tracked per frame and published with it.
- *
- * Why this exists at all: mpv imports the device instead of creating one, so
- * decoded nvdec frames and the render target live on the same VkDevice and
- * never cross PCIe. The GL path can't do that -- libmpv's GL backend has no
- * export surface, so a GL host either draws mpv into its own FBO (fine, the
- * current pipeline) or copies. This one renders on mpv's terms and exports on
- * the consumer's.
+ * mpv_render_context_render blocks until the frame's presentation time, so it
+ * owns its thread. Decoded nvdec frames, these render targets and the
+ * swapchain all live on one device, so nothing is exported or copied.
  *
  * Semaphore hygiene, because binary semaphores are unforgiving: mpv signals a
  * buffer's semaphore every render, and each signal must be matched by exactly
- * one wait. A consumer that takes a fresh frame owns that wait
- * (glWaitSemaphoreEXT). A published frame that gets *replaced* before any
- * consumer took it still carries a pending signal, so the render thread drains
- * it with an empty queue submission before reusing the buffer -- otherwise the
- * second signal is a validation error and, on some drivers, a hang.
+ * one wait. A consumer that takes a fresh frame owns that wait. A published
+ * frame that gets *replaced* before any consumer took it still carries a
+ * pending signal, so the render thread drains it with an empty queue
+ * submission before reusing the buffer -- otherwise the second signal is a
+ * validation error and, on some drivers, a hang.
  *
- * The protocol is two-directional. The render-done semaphore above orders
- * GL reads after mpv's writes; a second per-buffer semaphore ([Buffer
- * .glDoneSemaphore], "glDone") orders mpv's *next* write after GL's reads.
- * Without it there is a write-after-read hazard on wrap-around: when a buffer
- * rotates back to the render thread, mpv's queue starts overwriting the image
- * while the consumer's earlier sampling commands may still be executing --
- * periodic corruption that shows as flicker. The consumer signals glDone (via
- * its imported GL twin, plus a flush) when a fresh frame replaces the buffer
- * it was displaying, then calls [notifyGlDone]; the render thread submits an
- * empty queue batch waiting that semaphore before handing the image back to
- * mpv. Same-queue submission order then carries the dependency into mpv's own
- * submissions, so no CPU wait is needed. mpv_vulkan_fbo.wait_semaphore is NOT
- * used for this: the fork rewraps the VkImage every frame (buffers
+ * The protocol is two-directional. The render-done semaphore orders the
+ * consumer's reads after mpv's writes; a second per-buffer semaphore ([Buffer
+ * .glDoneSemaphore], "consumer done") orders mpv's *next* write after those
+ * reads. Without it there is a write-after-read hazard on wrap-around: when a
+ * buffer rotates back to the render thread, mpv's queue starts overwriting the
+ * image while the consumer's earlier sampling may still be executing --
+ * periodic corruption that shows as flicker. The consumer signals it on its
+ * own submit when a fresh frame replaces the buffer it was displaying, then
+ * calls [notifyGlDone]; the render thread submits an empty batch waiting that
+ * semaphore before handing the image back to mpv. mpv_vulkan_fbo.wait_semaphore
+ * is NOT used for this: the fork rewraps the VkImage every frame (buffers
  * alternate), and libplacebo's release-with-semaphore path early-returns on a
  * freshly wrapped ("unheld") image, silently dropping the wait.
  *
  * The handoff has a race the [retiring] slot closes: the instant
  * acquireDisplayFrame() switches [displayed], the old buffer would be free
- * for the render thread to pick -- but the consumer can only signal glDone
- * *after* that call returns. So the replaced buffer parks in [retiring],
- * excluded from the rotation, until notifyGlDone() marks its signal pending.
+ * for the render thread to pick -- but the consumer can only signal *after*
+ * that call returns. So the replaced buffer parks in [retiring], excluded
+ * from the rotation, until notifyGlDone() marks its signal pending.
  */
-class VideoPipelineVk(private val mpv: Mpv) {
+class VideoPipelineVk(private val mpv: Mpv, private val shared: SharedDevice) {
 
     /**
-     * Render on someone else's device instead of creating one.
-     *
-     * Set before [start] to share the presenter's device, so mpv's frames, the
-     * scene Skia draws and the swapchain all live on one VkDevice and nothing
-     * has to be exported and imported between them. The device must already
-     * carry the feature chain and extensions mpv needs, which is why the
-     * presenter creates it with them.
+     * The presenter's device. It must already carry the feature chain and
+     * extensions mpv needs, which is why the presenter creates it with them.
      */
     class SharedDevice(
         val instance: VkInstance,
@@ -129,8 +85,6 @@ class VideoPipelineVk(private val mpv: Mpv) {
         val queueLock: java.util.concurrent.locks.ReentrantLock?,
     )
 
-    var sharedDevice: SharedDevice? = null
-
     /**
      * The colour space this pipeline renders for, set from the source by the
      * host. Volatile because the video thread reads it while the host writes.
@@ -149,18 +103,18 @@ class VideoPipelineVk(private val mpv: Mpv) {
 
     /** Runs [block] holding the shared queue lock, if there is one. */
     private inline fun <T> withQueue(block: () -> T): T {
-        val l = sharedDevice?.queueLock ?: return block()
+        val l = shared.queueLock ?: return block()
         l.lock()
         try { return block() } finally { l.unlock() }
     }
 
     companion object {
-        /** VK_FORMAT_R8G8B8A8_UNORM: what GL_RGBA8 imports as, both ways. */
+        /** The SDR render format. */
         val FORMAT = VK_FORMAT_R8G8B8A8_UNORM
 
         /**
          * COLOR_ATTACHMENT is what mpv requires, STORAGE is what keeps it off
-         * its slow fallback paths, SAMPLED is what the GL consumer needs.
+         * its slow fallback paths, SAMPLED is what the presenter draws from.
          * The same value is passed in every mpv_vulkan_fbo, which must state
          * the usage the image was *created* with.
          *
@@ -179,50 +133,29 @@ class VideoPipelineVk(private val mpv: Mpv) {
             VK_IMAGE_USAGE_SAMPLED_BIT or
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT or
             VK_IMAGE_USAGE_TRANSFER_DST_BIT
-
-        // Both mandatory: the export path here needs them, and mpv's zero-copy
-        // nvdec interop refuses to load unless the device has them enabled
-        // *and* they are reported in mpv_vulkan_init_params.extensions.
-        val DEVICE_EXTENSIONS = listOf(
-            KHRExternalMemoryFd.VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
-            KHRExternalSemaphoreFd.VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME,
-        )
     }
 
     class Buffer {
         var image = VK_NULL_HANDLE
         var memory = VK_NULL_HANDLE
-        /** Exact allocation size; the GL import must state it verbatim. */
-        var allocationSize = 0L
-        /** Render-done semaphore mpv signals; consumer waits via its fd twin. */
+        /** Render-done semaphore mpv signals; the consumer's submit waits it. */
         var semaphore = VK_NULL_HANDLE
-        /** Opaque fd for [memory]; owned by the pipeline until a consumer
-         * imports it (GL import consumes the fd -- set [fdsOwnedByConsumer]). */
-        var memoryFd = -1
-        /** Opaque fd for [semaphore]; same ownership rule. */
-        var semaphoreFd = -1
-        /** GL-done semaphore: the consumer signals it (through the imported
-         * GL twin) when it stops displaying this buffer; the render thread
-         * waits it before mpv writes into the image again. */
+        /** Consumer-done semaphore: the consumer signals it when it stops
+         * displaying this buffer; the render thread waits it before mpv writes
+         * into the image again. */
         var glDoneSemaphore = VK_NULL_HANDLE
-        /** Opaque fd for [glDoneSemaphore]; same ownership rule. */
-        var glDoneSemaphoreFd = -1
-        /** True between the consumer's glDone signal (set on the consumer
-         * thread, after its flush) and the render thread's matching wait.
+        /** True between the consumer's signal (set on the consumer thread,
+         * after its submit) and the render thread's matching wait.
          * A fresh buffer never sampled stays false and needs no wait. */
         @Volatile var glDoneOwed = false
-        /** Layout mpv left the image in after the last render; the GL side
-         * passes it to glWaitSemaphoreEXT so the driver can transition. */
+        /** Layout mpv left the image in after the last render. */
         var outLayout = VK_IMAGE_LAYOUT_UNDEFINED
         var width = 0
         var height = 0
         /** The VkFormat it was created with; the target's depth can change it. */
         var format = 0
-        /** Identity for consumer-side import caches; bumped on reallocation. */
+        /** Identity for consumer-side wrap caches; bumped on reallocation. */
         var generation = 0
-        /** Consumer sets this after importing the fds, so the pipeline does
-         * not close what the GL driver now owns. */
-        @Volatile var fdsOwnedByConsumer = false
         /** True while the buffer carries an unwaited semaphore signal. */
         internal var signalPending = false
     }
@@ -236,17 +169,10 @@ class VideoPipelineVk(private val mpv: Mpv) {
     private var queueFamily = -1
     private var drainFence = VK_NULL_HANDLE
 
-    // The feature chain is heap-allocated because mpv_vulkan_init_params keeps
-    // a pointer to it: it must outlive the render context, not a stack frame.
-    private var f13: VkPhysicalDeviceVulkan13Features? = null
-    private var f12: VkPhysicalDeviceVulkan12Features? = null
-    private var f11: VkPhysicalDeviceVulkan11Features? = null
-    private var features2: VkPhysicalDeviceFeatures2? = null
-
     @Volatile var deviceName: String = ""
         private set
 
-    // -- Buffer handoff, same triple-buffer protocol as VideoPipeline. ------
+    // -- Buffer handoff. -----------------------------------------------------
 
     private val lock = Object()
     // Diagnostic lever: -Dnuvio.wayland.vkBuffers=1 removes rotation (and
@@ -332,42 +258,13 @@ class VideoPipelineVk(private val mpv: Mpv) {
             .format(r / elapsedSeconds, avgMs, f, gd / elapsedSeconds, targetWidth, targetHeight, lastGeneration)
     }
 
-    /** What a GL consumer needs to import one buffer, frozen for printing. */
-    data class ExportInfo(
-        val index: Int,
-        val generation: Int,
-        val width: Int,
-        val height: Int,
-        val memoryFd: Int,
-        val allocationSize: Long,
-        val semaphoreFd: Int,
-        val glDoneSemaphoreFd: Int,
-        val outLayout: Int,
-    )
-
-    fun exportSnapshot(): List<ExportInfo> = synchronized(lock) {
-        buffers.mapIndexed { i, b ->
-            ExportInfo(i, b.generation, b.width, b.height,
-                b.memoryFd, b.allocationSize, b.semaphoreFd, b.glDoneSemaphoreFd, b.outLayout)
-        }
-    }
-
     // -- Video thread. -------------------------------------------------------
 
     private fun run() {
         try {
-            // LWJGL's VkInstance/VkDevice constructors enumerate every device
-            // extension (~230 on NVIDIA, ~60KB of VkExtensionProperties) on
-            // the thread-local MemoryStack, whose 64KB default overflows once
-            // any caller frame is also pushed. Must be raised before this
-            // thread's stack is lazily created, i.e. before any stackPush().
-            if (org.lwjgl.system.Configuration.STACK_SIZE.get(64) < 512) {
-                org.lwjgl.system.Configuration.STACK_SIZE.set(512)
-            }
             initVulkan()
-            // Unlike GL there is no thread-bound context, but the render
-            // context is still created here so all mpv render calls -- and
-            // every queue submission they imply -- stay on this thread.
+            // Created here so all mpv render calls -- and every queue
+            // submission they imply -- stay on this thread.
             mpv.createRenderContextVulkan(
                 instance = instance.address(),
                 physDevice = physicalDevice.address(),
@@ -377,10 +274,10 @@ class VideoPipelineVk(private val mpv: Mpv) {
                 // through.
                 getInstanceProcAddr = VK.getFunctionProvider()
                     .getFunctionAddress("vkGetInstanceProcAddr"),
-                features = sharedDevice?.featuresChain ?: features2!!.address(),
-                extensions = sharedDevice?.extensions ?: DEVICE_EXTENSIONS,
+                features = shared.featuresChain,
+                extensions = shared.extensions,
                 queueFamily = queueFamily,
-                queueLock = sharedDevice?.queueLock,
+                queueLock = shared.queueLock,
             )
             val self = Thread.currentThread()
             mpv.setUpdateCallback {
@@ -392,9 +289,7 @@ class VideoPipelineVk(private val mpv: Mpv) {
             running = false
             // If the render context was created before the failure (e.g. the
             // update-callback hookup threw), it must be freed before the
-            // device it imported is destroyed and before the feature chain it
-            // still points at is released -- otherwise mpv keeps referencing
-            // freed memory. No-op when the context never came up.
+            // buffers it may still reference. No-op when it never came up.
             mpv.freeRenderContext()
             destroyVulkan()
             return
@@ -405,8 +300,8 @@ class VideoPipelineVk(private val mpv: Mpv) {
         try {
             loop()
         } finally {
-            // Teardown order matters: mpv's context submits to our queue, so
-            // it must be gone before the device it was imported into.
+            // Teardown order matters: mpv's context submits to the queue, so
+            // it must be gone before the buffers it renders into.
             mpv.freeRenderContext()
             destroyVulkan()
         }
@@ -633,14 +528,13 @@ class VideoPipelineVk(private val mpv: Mpv) {
      * Latest published frame, for the consumer.
      *
      * When [DisplayFrame.fresh] is true the consumer inherits the semaphore
-     * wait: it must glWaitSemaphoreEXT (or vkQueueSubmit-wait) on the buffer's
-     * semaphore, with [Buffer.outLayout], before sampling -- the pipeline
-     * stops tracking that signal the moment the frame is handed over. A
-     * generation change means the fds are new and must be re-imported.
+     * wait: its submit must wait the buffer's semaphore before sampling -- the
+     * pipeline stops tracking that signal the moment the frame is handed over.
+     * A generation change means the image is new and must be rewrapped.
      *
      * When [DisplayFrame.retired] is non-null the consumer owes that buffer a
-     * glDone signal: it must signal the buffer's glDone semaphore (GL twin),
-     * flush so the signal reaches the GPU, then call [notifyGlDone]. Until
+     * signal: its submit must signal the buffer's [Buffer.glDoneSemaphore],
+     * and only then may it call [notifyGlDone]. Until
      * then the buffer sits in [retiring], excluded from the render rotation,
      * so mpv cannot overwrite it under the consumer's still-executing reads.
      */
@@ -666,8 +560,7 @@ class VideoPipelineVk(private val mpv: Mpv) {
     }
 
     /**
-     * Consumer callback: the glDone signal for [b] has been issued and
-     * flushed. Only now may the render thread wait it -- enqueueing a GPU
+     * Consumer callback: the signal for [b] has been submitted. Only now may the render thread wait it -- enqueueing a GPU
      * wait for a signal that never reaches the queue would hang the device.
      * The unpark retries any render skipped while [b] was excluded.
      */
@@ -684,144 +577,22 @@ class VideoPipelineVk(private val mpv: Mpv) {
     }
 
     private fun initVulkan() {
-        sharedDevice?.let { shared ->
-            instance = shared.instance
-            physicalDevice = shared.physicalDevice
-            device = shared.device
-            queue = shared.queue
-            queueFamily = shared.queueFamily
-            stackPush().use { s ->
-                val props = VkPhysicalDeviceProperties.calloc(s)
-                vkGetPhysicalDeviceProperties(physicalDevice, props)
-                deviceName = props.deviceNameString()
-                val fci = VkFenceCreateInfo.calloc(s)
-                    .sType(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO)
-                val pf = s.mallocLong(1)
-                vkCheck(vkCreateFence(device, fci, null, pf), "vkCreateFence")
-                drainFence = pf.get(0)
-            }
-            println("[wayland-video] vk: sharing the presenter's device ($deviceName)")
-            return
-        }
+        instance = shared.instance
+        physicalDevice = shared.physicalDevice
+        device = shared.device
+        queue = shared.queue
+        queueFamily = shared.queueFamily
         stackPush().use { s ->
-            // Instance: 1.3, no layers, no instance extensions -- headless,
-            // and mpv/libplacebo need nothing beyond the loader entry point.
-            val app = VkApplicationInfo.calloc(s)
-                .sType(VK_STRUCTURE_TYPE_APPLICATION_INFO)
-                .pApplicationName(s.ASCII("nuvio-wayland"))
-                .apiVersion(VK13.VK_API_VERSION_1_3)
-            val ici = VkInstanceCreateInfo.calloc(s)
-                .sType(VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO)
-                .pApplicationInfo(app)
-            val pp = s.mallocPointer(1)
-            vkCheck(vkCreateInstance(ici, null, pp), "vkCreateInstance")
-            instance = VkInstance(pp.get(0), ici)
-
-            val count = s.mallocInt(1)
-            vkCheck(vkEnumeratePhysicalDevices(instance, count, null), "vkEnumeratePhysicalDevices")
-            check(count.get(0) > 0) { "no Vulkan devices" }
-            val devs = s.mallocPointer(count.get(0))
-            vkCheck(vkEnumeratePhysicalDevices(instance, count, devs), "vkEnumeratePhysicalDevices")
-            physicalDevice = VkPhysicalDevice(devs.get(0), instance)
-
             val props = VkPhysicalDeviceProperties.calloc(s)
             vkGetPhysicalDeviceProperties(physicalDevice, props)
             deviceName = props.deviceNameString()
-
-            // One family that does graphics + compute, like the C reference:
-            // mpv wants all three queue kinds and this host's NVIDIA family 0
-            // is all of them.
-            val qc = s.mallocInt(1)
-            vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, qc, null)
-            val qprops = VkQueueFamilyProperties.calloc(qc.get(0), s)
-            vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, qc, qprops)
-            queueFamily = (0 until qc.get(0)).firstOrNull { i ->
-                val flags = qprops.get(i).queueFlags()
-                flags and VK_QUEUE_GRAPHICS_BIT != 0 && flags and VK_QUEUE_COMPUTE_BIT != 0
-            } ?: throw IllegalStateException("no graphics+compute queue family")
-
-            // The export extensions are load-bearing twice over (frame export
-            // here, zero-copy nvdec inside mpv), so fail loudly if absent
-            // rather than let hwdec silently degrade.
-            val extCount = s.mallocInt(1)
-            vkCheck(
-                vkEnumerateDeviceExtensionProperties(physicalDevice, null as ByteBuffer?, extCount, null),
-                "vkEnumerateDeviceExtensionProperties",
-            )
-            val eprops = VkExtensionProperties.calloc(extCount.get(0))
-            try {
-                vkCheck(
-                    vkEnumerateDeviceExtensionProperties(physicalDevice, null as ByteBuffer?, extCount, eprops),
-                    "vkEnumerateDeviceExtensionProperties",
-                )
-                val available = (0 until extCount.get(0)).map { eprops.get(it).extensionNameString() }.toSet()
-                for (e in DEVICE_EXTENSIONS) {
-                    check(e in available) { "$deviceName lacks $e" }
-                }
-            } finally {
-                eprops.free()
-            }
-
-            // The feature chain mpv (via libplacebo) requires; creating the
-            // device without it makes mpv_render_context_create fail with
-            // MPV_ERROR_UNSUPPORTED. Heap-allocated: mpv holds the pointer for
-            // the life of the render context.
-            f13 = VkPhysicalDeviceVulkan13Features.calloc()
-                .sType(VK13.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES)
-                .synchronization2(true)
-                .dynamicRendering(true)
-                .maintenance4(true)
-            f12 = VkPhysicalDeviceVulkan12Features.calloc()
-                .sType(VK12.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES)
-                .pNext(f13!!.address())
-                .hostQueryReset(true)
-                .timelineSemaphore(true)
-                .bufferDeviceAddress(true)
-                .descriptorIndexing(true)
-                .uniformBufferStandardLayout(true)
-                .shaderSubgroupExtendedTypes(true)
-                .vulkanMemoryModel(true)
-                .vulkanMemoryModelDeviceScope(true)
-            f11 = VkPhysicalDeviceVulkan11Features.calloc()
-                .sType(VK12.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES)
-                .pNext(f12!!.address())
-                .samplerYcbcrConversion(true)
-                .storageBuffer16BitAccess(true)
-            features2 = VkPhysicalDeviceFeatures2.calloc()
-                .sType(VK11.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)
-                .pNext(f11!!.address())
-            features2!!.features()
-                .shaderImageGatherExtended(true)
-                .shaderStorageImageReadWithoutFormat(true)
-                .shaderStorageImageWriteWithoutFormat(true)
-
-            val qci = VkDeviceQueueCreateInfo.calloc(1, s)
-            qci.get(0)
-                .sType(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO)
-                .queueFamilyIndex(queueFamily)
-                .pQueuePriorities(s.floats(1.0f))
-
-            val extNames = s.mallocPointer(DEVICE_EXTENSIONS.size)
-            for (e in DEVICE_EXTENSIONS) extNames.put(s.ASCII(e))
-            extNames.flip()
-
-            val dci = VkDeviceCreateInfo.calloc(s)
-                .sType(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO)
-                .pNext(features2!!.address())
-                .pQueueCreateInfos(qci)
-                .ppEnabledExtensionNames(extNames)
-            vkCheck(vkCreateDevice(physicalDevice, dci, null, pp), "vkCreateDevice")
-            device = VkDevice(pp.get(0), physicalDevice, dci)
-
-            vkGetDeviceQueue(device, queueFamily, 0, pp)
-            queue = VkQueue(pp.get(0), device)
-
             val fci = VkFenceCreateInfo.calloc(s)
                 .sType(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO)
             val pf = s.mallocLong(1)
             vkCheck(vkCreateFence(device, fci, null, pf), "vkCreateFence")
             drainFence = pf.get(0)
         }
+        println("[wayland-video] vk: sharing the presenter's device ($deviceName)")
     }
 
     private fun findMemoryType(typeBits: Int, wanted: Int): Int {
@@ -839,21 +610,13 @@ class VideoPipelineVk(private val mpv: Mpv) {
 
     private fun allocateBuffer(b: Buffer, w: Int, h: Int) {
         stackPush().use { s ->
-            // OPAQUE_FD declared at image creation: exportability is part of
-            // the image's identity, not something bolted on at allocation.
-            val ext = VkExternalMemoryImageCreateInfo.calloc(s)
-                .sType(VK11.VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO)
-                .handleTypes(VK11.VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)
             val ici = VkImageCreateInfo.calloc(s)
                 .sType(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO)
-                .pNext(ext.address())
                 .imageType(VK_IMAGE_TYPE_2D)
                 .format(renderFormat)
                 .mipLevels(1)
                 .arrayLayers(1)
                 .samples(VK_SAMPLE_COUNT_1_BIT)
-                // OPTIMAL is fine across the fd: GL imports it with
-                // GL_OPTIMAL_TILING_EXT, and the same driver owns both sides.
                 .tiling(VK_IMAGE_TILING_OPTIMAL)
                 .usage(USAGE)
                 .sharingMode(VK_SHARING_MODE_EXCLUSIVE)
@@ -865,68 +628,29 @@ class VideoPipelineVk(private val mpv: Mpv) {
 
             val mr = VkMemoryRequirements.calloc(s)
             vkGetImageMemoryRequirements(device, b.image, mr)
-            // Dedicated allocation: required for OPAQUE_FD image export to be
-            // importable by GL on NVIDIA (the GL side binds the whole memory
-            // object to one texture), and it makes allocationSize exact.
             val dedicated = VkMemoryDedicatedAllocateInfo.calloc(s)
                 .sType(VK11.VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO)
                 .image(b.image)
-            val export = VkExportMemoryAllocateInfo.calloc(s)
-                .sType(VK11.VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO)
-                .pNext(dedicated.address())
-                .handleTypes(VK11.VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)
             val ai = VkMemoryAllocateInfo.calloc(s)
                 .sType(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
-                .pNext(export.address())
+                .pNext(dedicated.address())
                 .allocationSize(mr.size())
                 .memoryTypeIndex(findMemoryType(mr.memoryTypeBits(), VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
             vkCheck(vkAllocateMemory(device, ai, null, pl), "vkAllocateMemory")
             b.memory = pl.get(0)
-            b.allocationSize = mr.size()
             vkCheck(vkBindImageMemory(device, b.image, b.memory, 0), "vkBindImageMemory")
 
-            val pFd = s.mallocInt(1)
-            val mgfi = VkMemoryGetFdInfoKHR.calloc(s)
-                .sType(KHRExternalMemoryFd.VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR)
-                .memory(b.memory)
-                .handleType(VK11.VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)
-            vkCheck(vkGetMemoryFdKHR(device, mgfi, pFd), "vkGetMemoryFdKHR")
-            b.memoryFd = pFd.get(0)
-
-            val sExport = VkExportSemaphoreCreateInfo.calloc(s)
-                .sType(VK11.VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO)
-                .handleTypes(VK11.VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT)
             val sci = VkSemaphoreCreateInfo.calloc(s)
                 .sType(VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO)
-                .pNext(sExport.address())
             vkCheck(vkCreateSemaphore(device, sci, null, pl), "vkCreateSemaphore")
             b.semaphore = pl.get(0)
-
-            // Opaque-fd semaphores have reference transference: the fd names
-            // the semaphore itself, so exporting once at creation covers every
-            // future signal.
-            val sgfi = VkSemaphoreGetFdInfoKHR.calloc(s)
-                .sType(KHRExternalSemaphoreFd.VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR)
-                .semaphore(b.semaphore)
-                .handleType(VK11.VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT)
-            vkCheck(vkGetSemaphoreFdKHR(device, sgfi, pFd), "vkGetSemaphoreFdKHR")
-            b.semaphoreFd = pFd.get(0)
-
-            // The reverse-direction twin: GL signals, this queue waits.
-            // Same exportable-binary shape as the render-done semaphore.
             vkCheck(vkCreateSemaphore(device, sci, null, pl), "vkCreateSemaphore(glDone)")
             b.glDoneSemaphore = pl.get(0)
-            vkCheck(
-                vkGetSemaphoreFdKHR(device, sgfi.semaphore(b.glDoneSemaphore), pFd),
-                "vkGetSemaphoreFdKHR(glDone)",
-            )
-            b.glDoneSemaphoreFd = pFd.get(0)
 
             b.width = w
             b.height = h
             b.format = renderFormat
             b.outLayout = VK_IMAGE_LAYOUT_UNDEFINED
-            b.fdsOwnedByConsumer = false
             b.glDoneOwed = false
             b.generation = ++generationCounter
         }
@@ -936,18 +660,14 @@ class VideoPipelineVk(private val mpv: Mpv) {
 
     private fun releaseBuffer(b: Buffer) {
         if (b.glDoneOwed) {
-            // The consumer signaled glDone but no render waited it yet.
-            // Drain: unsignals the semaphore and proves the GL-side signal
-            // operation retired, so the destroy below cannot yank the payload
-            // out from under it. (The signal was flushed before the flag was
-            // set, so the bounded wait cannot time out in practice.)
+            // The consumer signaled but no render waited it yet. Drain:
+            // unsignals the semaphore and proves the signal retired, so the
+            // destroy below cannot yank the payload out from under it.
             //
             // Non-fatal, unlike the dropped-frame drain: this also runs on the
-            // teardown path, where the consumer's GL context may already be
-            // gone. A signal that can then never arrive must not throw out of
-            // destroyVulkan and leave the device -- and mpv's imported view of
-            // it -- undestroyed; the vkDeviceWaitIdle/vkQueueWaitIdle around
-            // this is what actually gates the destroys.
+            // teardown path, where a signal that can never arrive must not
+            // throw out of destroyVulkan; the vkDeviceWaitIdle/vkQueueWaitIdle
+            // around this is what actually gates the destroys.
             try {
                 drainSemaphore(b.glDoneSemaphore)
             } catch (t: Throwable) {
@@ -966,15 +686,6 @@ class VideoPipelineVk(private val mpv: Mpv) {
         if (b.image != VK_NULL_HANDLE || b.memory != VK_NULL_HANDLE) {
             vkQueueWaitIdle(queue)
         }
-        if (!b.fdsOwnedByConsumer) {
-            if (b.memoryFd >= 0) Posix.close(b.memoryFd)
-            if (b.semaphoreFd >= 0) Posix.close(b.semaphoreFd)
-            if (b.glDoneSemaphoreFd >= 0) Posix.close(b.glDoneSemaphoreFd)
-        }
-        b.memoryFd = -1
-        b.semaphoreFd = -1
-        b.glDoneSemaphoreFd = -1
-        b.fdsOwnedByConsumer = false
         if (b.semaphore != VK_NULL_HANDLE) {
             vkDestroySemaphore(device, b.semaphore, null); b.semaphore = VK_NULL_HANDLE
         }
@@ -989,7 +700,6 @@ class VideoPipelineVk(private val mpv: Mpv) {
         }
         b.width = 0
         b.height = 0
-        b.allocationSize = 0
         b.signalPending = false
     }
 
@@ -1019,7 +729,8 @@ class VideoPipelineVk(private val mpv: Mpv) {
 
     /**
      * Order mpv's next write into a buffer after the consumer's finished
-     * reads: an empty submission that waits the buffer's glDone semaphore.
+     * reads: an empty submission that waits the buffer's consumer-done
+     * semaphore.
      * No fence and no CPU wait -- a semaphore wait's second synchronization
      * scope covers everything later in submission order on this queue, and
      * mpv submits to this same queue (single-queue device, imported by the
@@ -1039,6 +750,7 @@ class VideoPipelineVk(private val mpv: Mpv) {
         }
     }
 
+    /** The buffers only: the device and instance are the presenter's. */
     private fun destroyVulkan() {
         if (::device.isInitialized) {
             vkDeviceWaitIdle(device)
@@ -1046,17 +758,10 @@ class VideoPipelineVk(private val mpv: Mpv) {
             if (drainFence != VK_NULL_HANDLE) {
                 vkDestroyFence(device, drainFence, null); drainFence = VK_NULL_HANDLE
             }
-            vkDestroyDevice(device, null)
         }
-        if (::instance.isInitialized) vkDestroyInstance(instance, null)
-        features2?.free(); features2 = null
-        f11?.free(); f11 = null
-        f12?.free(); f12 = null
-        f13?.free(); f13 = null
     }
 
-    /** Exported fds are raw kernel fds; only libc can close them. */
-    /** Also used by ChromeLayer, to close a dmabuf fd a failed import left over. */
+    /** libc, for ChromeLayer's dmabuf fds (only libc can close them) and _exit. */
     internal object Posix {
         private val closeHandle = Linker.nativeLinker().downcallHandle(
             Linker.nativeLinker().defaultLookup().find("close").orElseThrow(),

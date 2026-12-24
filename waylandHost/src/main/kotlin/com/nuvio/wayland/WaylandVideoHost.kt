@@ -2,39 +2,26 @@ package com.nuvio.wayland
 
 import com.nuvio.app.features.player.desktop.WaylandVideoBridge
 import com.nuvio.app.features.player.desktop.WaylandVideoLog
-import org.jetbrains.skia.BackendRenderTarget
 import org.jetbrains.skia.BlendMode
 import org.jetbrains.skia.Canvas
-import org.jetbrains.skia.ContentChangeMode
-import org.jetbrains.skia.ColorSpace
-import org.jetbrains.skia.DirectContext
-import org.jetbrains.skia.FramebufferFormat
 import org.jetbrains.skia.Paint
 import org.jetbrains.skia.Rect
-import org.jetbrains.skia.SamplingMode
-import org.jetbrains.skia.Surface
-import org.jetbrains.skia.SurfaceColorFormat
-import org.jetbrains.skia.SurfaceOrigin
-import org.lwjgl.opengl.GL11
-import org.lwjgl.opengl.GL30
 
 /**
  * Backs [WaylandVideoBridge] with the host's mpv instance.
  *
  * Playback control is mpv properties and commands. The video itself flows
- * through [VideoPipeline] on its own thread; this class is the consumer side:
- * the scene punches a transparent hole where the surface sits ([drawVideo]),
- * and [compositeVideo] paints the latest published frame into that hole,
- * underneath the UI layer. The scene is never rasterized on account of a video
- * frame -- that separation is the point of the design.
+ * through [VideoPipelineVk] on its own thread; this class gates which of its
+ * frames may be shown ([acquireVulkanFrame]) and tells the pipeline where the
+ * video sits. The scene is never rasterized on account of a video frame --
+ * that separation is the point of the design.
  */
 // Matches the chrome's maxVolumeLevel and mpv's volume-max: 1.0 is 100%.
 private const val MAX_VOLUME_LEVEL = 2f
 
 class WaylandVideoHost(
     private val mpv: Mpv,
-    private val pipeline: DisplayPipeline,
-    private val context: DirectContext,
+    private val pipeline: VideoPipelineVk,
 ) : WaylandVideoBridge.Delegate {
 
     // Where the video belongs, in framebuffer pixels. Reported by the surface
@@ -72,9 +59,9 @@ class WaylandVideoHost(
 
     /**
      * Called during scene rasterization where the video surface sits: clears
-     * that rectangle to transparent so [compositeVideo]'s output shows through
-     * from the layer below, while everything the scene draws after (controls,
-     * overlays, dialogs) stacks above.
+     * that rectangle to transparent so the video shows through from below,
+     * while everything the scene draws after (controls, overlays, dialogs)
+     * stacks above.
      */
     override fun drawVideo(canvas: Canvas, width: Float, height: Float) {
         holePunches++
@@ -84,166 +71,37 @@ class WaylandVideoHost(
         )
     }
 
-    // ---- Composite side (UI thread, window GL context) ----
-
-    // Skia wrappers over the pipeline's shared textures. Framebuffers do not
-    // cross contexts, so this side binds each texture into its own FBO and
-    // wraps that for Skia. Keyed by buffer generation: a reallocation on the
-    // video thread invalidates the wrapper.
-    private class Wrapper(
-        val fbo: Int,
-        val renderTarget: BackendRenderTarget,
-        val surface: Surface,
-        val generation: Int,
-    )
-
-    private val wrappers = HashMap<Int, Wrapper>()
-
-    /**
-     * Draw the newest published video frame into the window at the reported
-     * rect. Runs on the UI thread with the window context current, after the
-     * background clear and before the UI layer.
-     */
-    @Volatile private var lastCompositeNs = 0L
-
     /** True from START_FILE until the new file's first frame is published. */
     @Volatile private var awaitingFirstFrame = false
     @Volatile private var restartSeen = false
 
     /**
-     * Whether the last [compositeVideo] actually put a frame on the canvas.
+     * Whether the last [acquireVulkanFrame] handed over a frame to draw.
      * Read by the startup trace, which needs to say what a present contained.
      */
     @Volatile var drewVideo = false
         private set
 
-    fun compositeVideo(canvas: Canvas) {
-        drewVideo = false
-        if (!hasFile) return
-        if (rectWidth <= 0f || rectHeight <= 0f) return
-        val frame = pipeline.acquireFrame() ?: return
-        // Across a file change the pipeline still holds the OUTGOING file's
-        // last frame, and drawing it flashes the previous stream before the
-        // new one appears. PLAYBACK_RESTART alone is not enough -- the core
-        // resumes before the pipeline publishes -- so wait for a freshly
-        // published frame as well. One acquire only: a second one would
-        // report fresh=false and skip the cache invalidation below.
-        if (awaitingFirstFrame) {
-            if (!restartSeen || !frame.fresh) return
-            awaitingFirstFrame = false
-            traceSession("first frame on screen")
-            StartupTrace.mark("first video frame on screen")
-            // A few more frames of evidence that playback is continuous, then
-            // this stops being a startup.
-            StartupTrace.endAfter(400)
-        }
-        lastCompositeNs = System.nanoTime()
-
-        val wrapper = wrappers.getOrPut(frame.generation) {
-            val fbo = GL30.glGenFramebuffers()
-            GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, fbo)
-            GL30.glFramebufferTexture2D(
-                GL30.GL_FRAMEBUFFER, GL30.GL_COLOR_ATTACHMENT0,
-                GL11.GL_TEXTURE_2D, frame.texture, 0,
-            )
-            GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, 0)
-            val rt = BackendRenderTarget.makeGL(
-                frame.width, frame.height, 0, 8, fbo, FramebufferFormat.GR_GL_RGBA8,
-            )
-            // TOP_LEFT: mpv renders with flip_y=0 into an FBO, leaving the
-            // image top-row-first.
-            val surface = Surface.makeFromBackendRenderTarget(
-                context, rt, SurfaceOrigin.TOP_LEFT,
-                SurfaceColorFormat.RGBA_8888, ColorSpace.sRGB,
-            ) ?: error("could not wrap video texture for Skia")
-            evictStaleWrappers(keep = frame.generation)
-            // The FBO creation above went through raw GL behind Skia's back;
-            // its cached bindings are stale until told. Rare: once per
-            // texture generation, i.e. per resize.
-            context.resetGLAll()
-            Wrapper(fbo, rt, surface, frame.generation)
-        }
-
-        if (pipeline.probe && frame.fresh) {
-            // Consumer-side truth: what this context reads from the same
-            // texture, after the fence wait. Compare with the publish line.
-            GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, wrapper.fbo)
-            val px = java.nio.ByteBuffer.allocateDirect(4)
-            GL11.glReadPixels(
-                frame.width / 2, frame.height / 2, 1, 1,
-                GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, px,
-            )
-            GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, 0)
-            val v = (px.get(0).toInt() and 0xFF shl 16) or
-                (px.get(1).toInt() and 0xFF shl 8) or (px.get(2).toInt() and 0xFF)
-            println(
-                "[wayland-video] consume: gen=${frame.generation} tex=${frame.texture} " +
-                    "center=%06x".format(v),
-            )
-        }
-        if (frame.fresh) {
-            // Two invalidations, both mandatory, both learned the hard way:
-            // notifyContentWillChange drops Skia's cached image of this
-            // surface -- Surface.draw serves that cache, and mpv's writes are
-            // invisible to Skia, so without the notify every present shows
-            // each buffer's first frame forever (a static, flickering image).
-            // Dropping the cache costs nothing: copy-on-write only copies when
-            // a snapshot is *retained* across a write, and this one is not.
-            // The GL reset covers the second cache: a context only sees
-            // another context's writes to a shared texture after re-binding
-            // it, which Skia's state tracker would otherwise elide.
-            wrapper.surface.notifyContentWillChange(ContentChangeMode.DISCARD)
-            if (pipeline.rendersOnConsumerThread) {
-                // mpv's whole renderer just ran on this context (sampled
-                // mode): Skia's entire state mirror is fiction. Stremio's
-                // window()->resetOpenGLState() bracket, Skia edition.
-                context.resetGLAll()
-            } else {
-                context.resetGL(org.jetbrains.skia.GLBackendState.TEXTURE_BINDING)
-            }
-        }
-        // Surface.draw, not a snapshot: snapshots are copy-on-write and cost a
-        // full-frame copy whenever content changes -- which for video is every
-        // frame. The buffer is rendered at exactly the rect's size, so a 1:1
-        // draw at the rect's origin is the general case; a resize is a frame
-        // of mismatch at most.
-        if (rectWidth.toInt() == frame.width && rectHeight.toInt() == frame.height) {
-            wrapper.surface.draw(canvas, rectLeft.toInt(), rectTop.toInt(), null)
-        } else {
-            val snapshot = wrapper.surface.makeImageSnapshot()
-            canvas.drawImageRect(
-                snapshot,
-                Rect.makeWH(frame.width.toFloat(), frame.height.toFloat()),
-                Rect.makeXYWH(rectLeft, rectTop, rectWidth, rectHeight),
-                SamplingMode.LINEAR,
-                null,
-                true,
-            )
-            snapshot.close()
-        }
-        composites++
-        drewVideo = true
-    }
-
     /** A frame from the Vulkan pipeline, and whether it may be drawn yet. */
     class VulkanFrame(val frame: VideoPipelineVk.DisplayFrame, val draw: Boolean)
 
     /**
-     * The Vulkan analogue of [compositeVideo]: identical bookkeeping, no GL.
+     * The newest frame, and whether it may be drawn yet.
      *
-     * This exists because that bookkeeping is not incidental to drawing. It is
-     * what clears awaitingFirstFrame -- which is what the controls page reads
-     * as "still loading", so skipping it leaves the loading wheel up for the
-     * whole session -- and it is what refuses the outgoing file's last frame
-     * across a stream change, which is the flash of the previous stream.
+     * The bookkeeping is not incidental to drawing. It is what clears
+     * awaitingFirstFrame -- which is what the controls page reads as "still
+     * loading", so skipping it leaves the loading wheel up for the whole
+     * session -- and it is what refuses the outgoing file's last frame across
+     * a stream change, which is the flash of the previous stream.
      *
      * The frame is returned either way, because the caller owes it the
      * semaphore handoff whether or not it draws it.
      */
-    fun acquireVulkanFrame(vk: VideoPipelineVk): VulkanFrame? {
+    fun acquireVulkanFrame(): VulkanFrame? {
+        drewVideo = false
         if (!hasFile) return null
         if (rectWidth <= 0f || rectHeight <= 0f) return null
-        val frame = vk.acquireDisplayFrame() ?: return null
+        val frame = pipeline.acquireDisplayFrame() ?: return null
         if (awaitingFirstFrame) {
             if (!restartSeen || !frame.fresh) return VulkanFrame(frame, draw = false)
             awaitingFirstFrame = false
@@ -251,23 +109,9 @@ class WaylandVideoHost(
             StartupTrace.mark("first video frame on screen")
             StartupTrace.endAfter(400)
         }
-        lastCompositeNs = System.nanoTime()
         composites++
         drewVideo = true
         return VulkanFrame(frame, draw = true)
-    }
-
-    private fun evictStaleWrappers(keep: Int) {
-        // Generations only grow; anything older than (keep - 3) can no longer
-        // be republished by the triple-buffered pipeline.
-        val stale = wrappers.keys.filter { it < keep - 3 }
-        for (g in stale) {
-            wrappers.remove(g)?.let {
-                it.surface.close()
-                it.renderTarget.close()
-                GL30.glDeleteFramebuffers(it.fbo)
-            }
-        }
     }
 
     // ---- web chrome (stock controls.html in WPE) ----

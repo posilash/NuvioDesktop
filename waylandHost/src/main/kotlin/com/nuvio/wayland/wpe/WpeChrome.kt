@@ -25,16 +25,13 @@ import java.lang.invoke.MethodType
  * nowhere on its own: every frame reaches [handleBuffer] through the view's
  * render_buffer, which is overridden here (see [overrideRenderBuffer]).
  *
- * Two buffer kinds, chosen by `-Dnuvio.wayland.chromeGpu` (default true):
+ * WebKit renders on [drmDevice] and each frame is a dmabuf. Nothing is copied;
+ * the consumer imports it and composites it, so per-frame cost is independent
+ * of the window's pixel area. Should WebKit fall back to shared-memory buffers
+ * anyway, those are copied out on the GLib thread and handed over as
+ * [ShmFrame]s.
  *
- * - GPU: WebKit renders on [drmDevice] and each frame is a dmabuf. Nothing is
- *   copied; the consumer imports it and composites it. Per-frame cost is then
- *   independent of the window's pixel area.
- * - SHM: WebKit is forced off the GPU and frames are shared-memory buffers,
- *   copied out on the GLib thread and handed over as [ShmFrame]s. The A/B
- *   reference, and what a run without the GPU path falls back to.
- *
- * In both, `wpe_view_buffer_rendered` -- WebKit's frame-done -- is sent when
+ * Either way, `wpe_view_buffer_rendered` -- WebKit's frame-done -- is sent when
  * the consumer takes a frame, so the page paces itself to the host's rate.
  *
  * Threading: all WebKit calls happen on the GLib thread ([Glib.post]);
@@ -43,11 +40,6 @@ import java.lang.invoke.MethodType
 class WpeChrome(
     private val width: Int,
     private val height: Int,
-    /**
-     * False forces the SHM path even when the GPU one is available -- the
-     * legacy in-loop consumer has nothing to import a dmabuf into.
-     */
-    private val allowGpu: Boolean = true,
     /**
      * Render node WebKit draws on. It has to be the GPU that presents: on a
      * hybrid machine headless picks the first device it finds, and a buffer
@@ -195,12 +187,6 @@ class WpeChrome(
         // compositor, which waits on an image only the main thread can fulfil.
         // The page then froze for good soon after the chrome hid.
         setEnv("WEBKIT_DISABLE_MEMORY_PRESSURE_MONITOR", "1")
-        if (!allowGpu) {
-            // Set before WebKit loads and before any web process is spawned;
-            // children inherit the environment at fork.
-            setEnv("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
-            setEnv("WEBKIT_DISABLE_COMPOSITING_MODE", "1")
-        }
         if (System.getProperty("nuvio.wayland.chromeSoftware")?.toBoolean() == true) {
             setEnv("LIBGL_ALWAYS_SOFTWARE", "1")
             setEnv("GALLIUM_DRIVER", "llvmpipe")
@@ -213,7 +199,7 @@ class WpeChrome(
         val display = Arena.ofConfined().use { a ->
             val error = a.allocate(ADDRESS)
             var display = MemorySegment.NULL
-            if (allowGpu && drmDevice != null) {
+            if (drmDevice != null) {
                 display = fn(webkit, "wpe_display_headless_new_for_device",
                     FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS))
                     .invokeExact(a.allocateFrom(drmDevice), error) as MemorySegment
@@ -232,8 +218,8 @@ class WpeChrome(
             check(connected != 0) { "wpe_display_connect: ${errorMessage(error)}" }
             display
         }
-        gpuActive = allowGpu
-        println("[wpe] headless display on ${if (allowGpu) drmDevice ?: "default device" else "SHM"}")
+        gpuActive = true
+        println("[wpe] headless display on ${drmDevice ?: "default device"}")
 
         val webViewType = fn(webkit, "webkit_web_view_get_type", FunctionDescriptor.of(JAVA_LONG))
             .invokeExact() as Long
@@ -546,15 +532,6 @@ class WpeChrome(
     fun bufferWidth(buffer: MemorySegment): Int = hWidth.invokeExact(buffer) as Int
 
     fun bufferHeight(buffer: MemorySegment): Int = hHeight.invokeExact(buffer) as Int
-
-    /**
-     * EGLImage for [buffer], for the GL consumer. Owned by the buffer and
-     * valid until it is released. It belongs to the headless display's own
-     * EGLDisplay, so binding it in the window's context is cross-display.
-     */
-    fun eglImageOf(buffer: MemorySegment): MemorySegment =
-        fn(webkit, "wpe_buffer_import_to_egl_image", FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS))
-            .invokeExact(buffer, MemorySegment.NULL) as MemorySegment
 
     /**
      * What a dmabuf describes. Single plane only, which is what WebKit hands

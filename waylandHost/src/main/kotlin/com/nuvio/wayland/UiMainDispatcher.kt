@@ -29,9 +29,7 @@ import kotlin.coroutines.CoroutineContext
  * everything the app posts to `Dispatchers.Main` lands on the thread that
  * actually owns the UI, which is what that dispatcher is supposed to mean.
  *
- * Falls back to the EDT whenever no UI thread is installed -- including the
- * whole `-Pnuvio.wayland.uiThread=false` path, where it is behaviourally
- * identical to the Swing dispatcher it displaces.
+ * Falls back to the EDT until the UI thread is installed.
  */
 @OptIn(InternalCoroutinesApi::class)
 class NuvioMainDispatcherFactory : MainDispatcherFactory {

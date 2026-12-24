@@ -20,11 +20,8 @@ import java.lang.invoke.MethodType
  * a small enough surface that binding it directly is less code than a wrapper
  * would be.
  *
- * Only what the Wayland host needs is bound. The interesting part is
- * [MPV_RENDER_API_TYPE_OPENGL_NEXT]: it takes exactly the same parameters as
- * the long-standing "opengl" type but renders with libplacebo -- the same
- * renderer vo=gpu-next uses -- rather than the legacy gl_video one. For a
- * client that is a one-string change.
+ * Only what the Wayland host needs is bound: the fork's "vulkan" render API
+ * (mpv/render_vk.h), which renders with libplacebo into images the host owns.
  */
 class Mpv private constructor(private val handle: MemorySegment, private val arena: Arena) {
 
@@ -72,9 +69,6 @@ class Mpv private constructor(private val handle: MemorySegment, private val are
 
         const val MPV_RENDER_PARAM_INVALID = 0
         const val MPV_RENDER_PARAM_API_TYPE = 1
-        const val MPV_RENDER_PARAM_OPENGL_INIT_PARAMS = 2
-        const val MPV_RENDER_PARAM_OPENGL_FBO = 3
-        const val MPV_RENDER_PARAM_FLIP_Y = 4
         const val MPV_RENDER_PARAM_ADVANCED_CONTROL = 10
         const val MPV_RENDER_PARAM_NEXT_FRAME_INFO = 11
         const val MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME = 12
@@ -85,9 +79,6 @@ class Mpv private constructor(private val handle: MemorySegment, private val are
 
         const val MPV_RENDER_FRAME_INFO_PRESENT = 1L shl 0
 
-        const val MPV_RENDER_API_TYPE_OPENGL = "opengl"
-        const val MPV_ERROR_NOT_IMPLEMENTED = -19
-        const val MPV_RENDER_API_TYPE_OPENGL_NEXT = "opengl-next"
         const val MPV_RENDER_API_TYPE_VULKAN = "vulkan"
 
         // struct mpv_render_param { int type; void *data; }  -- 4 + 4 pad + 8
@@ -101,14 +92,6 @@ class Mpv private constructor(private val handle: MemorySegment, private val are
         private val RENDER_FRAME_INFO: MemoryLayout = MemoryLayout.structLayout(
             java.lang.foreign.ValueLayout.JAVA_LONG.withName("flags"),
             java.lang.foreign.ValueLayout.JAVA_LONG.withName("target_time"),
-        )
-
-        // struct mpv_opengl_fbo { int fbo, w, h, internal_format; }
-        private val OPENGL_FBO: MemoryLayout = MemoryLayout.structLayout(
-            JAVA_INT.withName("fbo"),
-            JAVA_INT.withName("w"),
-            JAVA_INT.withName("h"),
-            JAVA_INT.withName("internal_format"),
         )
 
         // struct mpv_vulkan_init_params (fork mpv/render_vk.h) -- 104 bytes.
@@ -271,8 +254,8 @@ class Mpv private constructor(private val handle: MemorySegment, private val are
          *
          * An installed image carries its own: the render API this host is
          * written against is fork-only, so picking up whatever libmpv.so.2 the
-         * system happens to have would silently drop it to the legacy GL
-         * renderer. Found by walking out of the jar's directory rather than
+         * system happens to have would fail to create a render context at all.
+         * Found by walking out of the jar's directory rather than
          * configured, so nothing has to pass a path.
          */
         private fun bundledLibmpv(): String? = runCatching {
@@ -315,7 +298,6 @@ class Mpv private constructor(private val handle: MemorySegment, private val are
     }
 
     private var renderCtx: MemorySegment = MemorySegment.NULL
-    private var procAddressStub: MemorySegment = MemorySegment.NULL
 
     @Volatile
     private var shuttingDown = false
@@ -354,75 +336,12 @@ class Mpv private constructor(private val handle: MemorySegment, private val are
     }
 
     /**
-     * Create the render context. [getProcAddress] resolves GL entry points; the
-     * host supplies it because mpv must use the same loader the window system
-     * does -- here GLFW's, so the EGL context GLFW created is the one mpv sees.
-     */
-    fun createRenderContext(apiType: String, getProcAddress: (String) -> Long) {
-        val upcallType = MethodType.methodType(
-            MemorySegment::class.java, MemorySegment::class.java, MemorySegment::class.java,
-        )
-        val target = MethodHandles.lookup().findStatic(
-            ProcAddressBridge::class.java, "resolve", upcallType,
-        )
-        ProcAddressBridge.resolver = getProcAddress
-        procAddressStub = linker.upcallStub(
-            target,
-            FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS),
-            arena,
-        )
-
-        // struct mpv_opengl_init_params { get_proc_address; ctx; }
-        val glInit = arena.allocate(ADDRESS, 2)
-        glInit.setAtIndex(ADDRESS, 0, procAddressStub)
-        glInit.setAtIndex(ADDRESS, 1, MemorySegment.NULL)
-
-        // Stremio's model, adopted deliberately: WITHOUT advanced control
-        // mpv's core free-runs on its own clock and render() hands over the
-        // current frame non-blocking. There is no timing contract for the
-        // host to violate: a late present repeats a frame silently instead
-        // of cascading into counted drops. The paced mode (blocking render +
-        // report_swap) measures golden when nothing delays presents, and is
-        // kept behind -Dnuvio.wayland.paced=true for A/B.
-        val advanced = arena.allocateFrom(JAVA_INT, if (pacedMode) 1 else 0)
-
-        val params = arena.allocate(RENDER_PARAM, 4)
-        fun put(i: Int, type: Int, data: MemorySegment) {
-            val off = i.toLong() * RENDER_PARAM.byteSize()
-            params.set(JAVA_INT, off, type)
-            params.set(ADDRESS, off + 8, data)
-        }
-        put(0, MPV_RENDER_PARAM_API_TYPE, arena.allocateFrom(apiType))
-        put(1, MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, glInit)
-        put(2, MPV_RENDER_PARAM_ADVANCED_CONTROL, advanced)
-        put(3, MPV_RENDER_PARAM_INVALID, MemorySegment.NULL)
-
-        val out = arena.allocate(ADDRESS)
-        var r = mpvRenderContextCreate.invokeExact(out, handle, params) as Int
-        // "opengl-next" is fork-only (see the class comment). A distribution's
-        // libmpv answers NOT_IMPLEMENTED, and the legacy GL renderer still
-        // plays -- without libplacebo, so without gpu-next quality.
-        if (r == MPV_ERROR_NOT_IMPLEMENTED && apiType == MPV_RENDER_API_TYPE_OPENGL_NEXT) {
-            System.err.println(
-                "[mpv] this libmpv has no $MPV_RENDER_API_TYPE_OPENGL_NEXT backend; " +
-                    "falling back to $MPV_RENDER_API_TYPE_OPENGL. Build the vk-hwdec " +
-                    "fork for the gpu-next renderer.",
-            )
-            put(0, MPV_RENDER_PARAM_API_TYPE, arena.allocateFrom(MPV_RENDER_API_TYPE_OPENGL))
-            r = mpvRenderContextCreate.invokeExact(out, handle, params) as Int
-        }
-        check(r >= 0) { "mpv_render_context_create($apiType) -> $r" }
-        renderCtx = out.get(ADDRESS, 0)
-    }
-
-    /**
      * Create a "vulkan" render context against a device the host owns.
      *
      * Fork-only API (mpv/render_vk.h, branch vk-hwdec): upstream libmpv's
      * render API supports only the GL and sw backends. mpv imports the given
      * device via libplacebo instead of creating its own, so it renders
-     * straight into VkImages the host allocated -- the piece that makes a
-     * VK->GL memory-object bridge (or a future all-Vulkan window) possible.
+     * straight into VkImages the host allocated.
      *
      * All handles are raw Vulkan handles as longs; [getInstanceProcAddr] is
      * the *address of* vkGetInstanceProcAddr from whichever loader created
@@ -650,46 +569,11 @@ class Mpv private constructor(private val handle: MemorySegment, private val are
     }
 
     /**
-     * Render one frame into [fbo] at [w] x [h].
-     *
-     * Blocks until the frame's presentation time -- mpv's own display sync.
-     * That is precisely what a dedicated video thread wants, and precisely
-     * what must never run on a thread that also draws UI: an earlier revision
-     * called this on the Compose thread and pinned the entire application to
-     * the video's frame rate. The pacing belongs to mpv; the threading
-     * belongs to the caller.
-     */
-    fun render(fbo: Int, w: Int, h: Int): Int {
-        if (renderCtx.equals(MemorySegment.NULL)) return -1
-        Arena.ofConfined().use { frame ->
-            val target = frame.allocate(OPENGL_FBO)
-            target.set(JAVA_INT, 0, fbo)
-            target.set(JAVA_INT, 4, w)
-            target.set(JAVA_INT, 8, h)
-            target.set(JAVA_INT, 12, 0) // internal_format: 0 = let mpv choose
-            val flip = frame.allocateFrom(JAVA_INT, 0)
-
-            val params = frame.allocate(RENDER_PARAM, 4)
-            fun put(i: Int, type: Int, data: MemorySegment) {
-                val off = i.toLong() * RENDER_PARAM.byteSize()
-                params.set(JAVA_INT, off, type)
-                params.set(ADDRESS, off + 8, data)
-            }
-            put(0, MPV_RENDER_PARAM_OPENGL_FBO, target)
-            put(1, MPV_RENDER_PARAM_FLIP_Y, flip)
-            put(2, MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, blockForTargetTime(frame))
-            put(3, MPV_RENDER_PARAM_INVALID, MemorySegment.NULL)
-
-            return mpvRenderContextRender.invokeExact(renderCtx, params) as Int
-        }
-    }
-
-    /**
      * Install the render-context update callback.
      *
      * mpv invokes it from an internal thread whenever a new frame (or other
      * update) is available; [callback] must only signal -- never call back
-     * into mpv, and never touch GL.
+     * into mpv.
      */
     fun setUpdateCallback(callback: Runnable) {
         check(!renderCtx.equals(MemorySegment.NULL)) { "render context not created" }
@@ -703,8 +587,8 @@ class Mpv private constructor(private val handle: MemorySegment, private val are
     }
 
     /**
-     * Free the render context. Must be called from the thread that owns the
-     * GL context it was created against, before [close].
+     * Free the render context. Must be called from the video thread, before
+     * [close].
      */
     fun freeRenderContext() {
         if (renderCtx.equals(MemorySegment.NULL)) return
@@ -903,9 +787,8 @@ class Mpv private constructor(private val handle: MemorySegment, private val are
     }
 
     fun close() {
-        // The render context belongs to the video thread's GL context; freeing
-        // it from here would touch GL from the wrong thread. freeRenderContext()
-        // runs on that thread during its shutdown, before this is called.
+        // The render context belongs to the video thread; freeRenderContext()
+        // runs there during its shutdown, before this is called.
         check(renderCtx.equals(MemorySegment.NULL)) {
             "freeRenderContext() must run (on the video thread) before close()"
         }
@@ -923,18 +806,5 @@ internal object UpdateCallbackBridge {
     @JvmStatic
     fun invoke(ctx: MemorySegment) {
         callback?.run()
-    }
-}
-
-/** Upcall target for mpv's GL loader. FFM upcalls need a static method. */
-internal object ProcAddressBridge {
-    @JvmStatic
-    var resolver: ((String) -> Long)? = null
-
-    @JvmStatic
-    fun resolve(ctx: MemorySegment, name: MemorySegment): MemorySegment {
-        val n = name.reinterpret(Long.MAX_VALUE).getString(0)
-        val addr = resolver?.invoke(n) ?: 0L
-        return MemorySegment.ofAddress(addr)
     }
 }
