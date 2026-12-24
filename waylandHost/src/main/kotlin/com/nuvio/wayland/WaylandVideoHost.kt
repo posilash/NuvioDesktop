@@ -392,12 +392,7 @@ class WaylandVideoHost(
     override fun setSpeed(speed: Float) = mpv.setProperty("speed", speed.toString())
     override fun setMuted(muted: Boolean) = mpv.setProperty("mute", if (muted) "yes" else "no")
 
-    override fun audioLevel(): com.nuvio.app.features.player.PlayerAudioLevel =
-        com.nuvio.app.features.player.PlayerAudioLevel(
-            fraction = ((mpv.cachedDouble("volume") ?: 100.0) / 100.0).toFloat()
-                .coerceIn(0f, MAX_VOLUME_LEVEL),
-            isMuted = mpv.cachedBoolean("mute") ?: false,
-        )
+
 
     override fun setVolumeFraction(fraction: Float) {
         mpv.setProperty("volume", (fraction.coerceIn(0f, MAX_VOLUME_LEVEL) * 100.0).toString())
@@ -688,12 +683,13 @@ class WaylandVideoHost(
             // The speed cycler and its label both read this back; without it
             // they see 1x forever and cycling sticks at the first step.
             playbackSpeed = (mpv.cachedDouble("speed") ?: 1.0).toFloat(),
-            volumeLevel = audioLevel().let { if (it.isMuted) 0f else it.fraction },
+            volumeLevel = if (mpv.cachedBoolean("mute") == true) 0f
+                else ((mpv.cachedDouble("volume") ?: 100.0) / 100.0).toFloat().coerceIn(0f, MAX_VOLUME_LEVEL),
         )
     }
 
     companion object {
-        /** Everything snapshot()/audioLevel() read, pushed rather than polled. */
+        /** Everything snapshot() reads, pushed rather than polled. */
         val OBSERVED_PROPERTIES = listOf(
             "time-pos", "duration", "demuxer-cache-time", "pause",
             "idle-active", "seeking", "paused-for-cache", "eof-reached",

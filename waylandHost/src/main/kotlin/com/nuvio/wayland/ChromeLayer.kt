@@ -40,13 +40,10 @@ class ChromeLayer(private val chrome: WpeChrome, private val vk: VkPresenter) {
      * The page's frame budget, not our cost: WPE renders the next frame only
      * when acked, so this is what paces it.
      */
-    private val ackDelayMs: Int by lazy {
-        // A frame costs ~0.1ms and copies nothing, so a lower cap is pure
-        // input latency: at 30fps the page measured 15-21fps while visible,
-        // which is what makes hover and scrubbing feel laggy.
-        val fps = System.getProperty("nuvio.wayland.chromeFps")?.toIntOrNull() ?: 120
-        (1000 / fps).coerceAtLeast(1)
-    }
+    // 120fps. A frame costs ~0.1ms and copies nothing, so a lower cap is pure
+    // input latency: at 30fps the page measured 15-21fps while visible, which
+    // is what makes hover and scrubbing feel laggy.
+    private val ackDelayMs = 1000 / 120
 
     /**
      * Adopt the newest exported chrome frame, if there is one. Returns true
@@ -80,13 +77,12 @@ class ChromeLayer(private val chrome: WpeChrome, private val vk: VkPresenter) {
             // no chrome at all. Ack it on the same slow trickle WpeChrome
             // uses while hidden: the page keeps breathing at ~5fps, which
             // costs nothing and keeps it revealable.
-            var drained = chrome.takeBuffer()?.let { chrome.releaseBufferAsync(it); true } ?: false
-            if (chrome.takeShmFrame() != null) drained = true
+            val drained = chrome.takeBuffer()?.let { chrome.releaseBufferAsync(it); true } ?: false
             if (drained) chrome.ackFrameAfter(HIDDEN_ACK_MS)
             return dirty
         }
         val start = System.nanoTime()
-        val changed = if (chrome.gpuActive) updateFromDmabuf() else drainShm()
+        val changed = updateFromDmabuf()
         if (changed) {
             val ns = System.nanoTime() - start
             updates++
@@ -247,16 +243,6 @@ class ChromeLayer(private val chrome: WpeChrome, private val vk: VkPresenter) {
         drawNanos += System.nanoTime() - t
     }
 
-    /** A shared-memory frame: nothing to import, so drop it and keep the page alive. */
-    private fun drainShm(): Boolean {
-        chrome.takeShmFrame() ?: return false
-        if (importErrors++ == 0L) {
-            System.err.println("[chrome] WebKit fell back to shared-memory buffers; the player controls cannot be shown")
-        }
-        chrome.ackFrameAfter(ackDelayMs)
-        return false
-    }
-
     /**
      * Stop drawing and give any held buffer back. Called when the activity
      * gate hides the chrome, so a hidden chrome costs nothing at all -- no
@@ -302,10 +288,9 @@ class ChromeLayer(private val chrome: WpeChrome, private val vk: VkPresenter) {
         val avgMs = if (u > 0) ns / 1e6 / u else 0.0
         val drawMs = if (u > 0) dn / 1e6 / u else 0.0
         return (
-            "chrome: path=%s frames/s=%.1f adopt=%.2fms adoptMax=%.2fms blit=%.2fms " +
+            "chrome: frames/s=%.1f adopt=%.2fms adoptMax=%.2fms blit=%.2fms " +
                 "size=%dx%d (%.2fMpx) perMpx=%.2fms errs=%d imports=%d"
             ).format(
-            if (chrome.gpuActive) "gpu" else "shm",
             u / elapsedSeconds, avgMs, mx / 1e6, drawMs,
             texW, texH, mpx,
             if (mpx > 0) avgMs / mpx else 0.0,

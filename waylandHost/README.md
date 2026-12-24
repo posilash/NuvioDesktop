@@ -20,11 +20,11 @@ Skia's Vulkan (Graphite) backend on a device we create, avoids AWT entirely.
 
 ## Run
 
-    ./gradlew :waylandHost:run -Pnuvio.wayland.realApp=true \
-        -Pnuvio.wayland.libmpv=/path/to/fork/libmpv.so.2
+    ./gradlew :waylandHost:run -Pnuvio.wayland.libmpv=/path/to/fork/libmpv.so.2
 
-renders `com.nuvio.app.App()` with no change to composeApp. `-Pnuvio.wayland.media=`
-plays a file under the harness scene instead.
+renders `com.nuvio.app.App()`. Other properties: `media` (a file to load at
+start), `hwdec`, `mpvExtra` (`k=v;k=v` set on mpv), `videoLog`, `displayFps`,
+`vkFormat` and `exitAfterMs`, each as `-Pnuvio.wayland.<name>=`.
 
 ## Layout
 
@@ -33,7 +33,8 @@ One VkDevice is shared by everything (`VkPresenter`):
   - **Video**: mpv renders through the fork's `vulkan` render API
     (`VideoPipelineVk`) on its own thread, into images on the shared device,
     with zero-copy nvdec. The frames go to their own `wl_subsurface` below the
-    window (`VideoSubsurface`), the only surface that ever goes HDR.
+    window (`VideoSubsurface`), the only surface that ever goes HDR; the
+    window is sRGB with a transparent hole over the video.
   - **UI**: Compose rasterizes on the `nuvio-ui` thread (`UiPipeline`) into
     Graphite buffers; the presenting thread draws only the newest one.
   - **Player controls**: WPE WebKit renders the upstream web overlay on the GPU

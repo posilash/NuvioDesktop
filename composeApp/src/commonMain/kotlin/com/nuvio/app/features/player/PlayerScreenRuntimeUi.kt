@@ -56,7 +56,6 @@ import com.nuvio.app.features.watching.application.WatchingState
 import com.nuvio.app.features.autosync.AutoSyncState
 import com.nuvio.app.features.autosync.AutoSyncSyncedSubtitle
 import com.nuvio.app.isDesktop
-import com.nuvio.app.usesNativePlayerChrome
 import com.nuvio.app.features.player.skip.creditsStartSeconds
 import com.nuvio.app.features.player.skip.internalSkipAction
 import com.nuvio.app.features.tracking.TrackingScrobbleCoordinator
@@ -582,17 +581,13 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
     val fold = LocalFold.current?.takeIf { !isInPip }
     val videoModifier = if (fold != null) Modifier.fillMaxWidth().height(fold.top) else Modifier.fillMaxSize()
     val panelModifier = if (fold != null) Modifier.fillMaxSize().padding(top = fold.bottom) else Modifier.fillMaxSize()
-    val playbackGesturesEnabled = !usesNativePlayerChrome && !isInPip && initialLoadCompleted && errorMessage == null
-    // Touch-style surface gestures belong where Compose owns the player chrome.
-    // When the web chrome draws the controls it also owns the pointer; a host
-    // that forwards input to both layers must not let a drag on the controls
-    // double as a seek gesture.
-    val enableSurfaceGestures = !usesNativePlayerChrome && !isInPip
+    val playbackGesturesEnabled = !isDesktop && !isInPip && initialLoadCompleted && errorMessage == null
+    val enableSurfaceGestures = !isDesktop && !isInPip
 
     BindAutoSyncRuntimeEffects() // AutoSync hook
 
     Box(
-        modifier = desktopPlayerInput(Modifier)
+        modifier = Modifier
             .fillMaxSize()
             .padding(end = partyPanelInset)
             .clipToBounds()
@@ -768,7 +763,7 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
             )
         }
 
-        if (!usesNativePlayerChrome) {
+        if (!isDesktop) {
             RenderPlayerControls(
                 displayedPositionMs = displayedPositionMs,
                 isEpisode = isEpisode,
@@ -780,19 +775,19 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
             RenderPlaybackOverlays(
                 runtime = runtime,
                 displayedPositionMs = displayedPositionMs,
-                currentGestureFeedback = currentGestureFeedback.takeUnless { usesNativePlayerChrome },
+                currentGestureFeedback = currentGestureFeedback,
                 p2pInitialLoadingMessage = p2pInitialLoadingMessage,
                 p2pInitialLoadingProgress = p2pInitialLoadingProgress,
                 showP2pRebufferStats = showP2pRebufferStats,
                 p2pRebufferMessage = p2pRebufferMessage,
                 p2pRebufferProgress = p2pRebufferProgress,
-                suppressOpeningOverlay = usesNativePlayerChrome && playerSurfaceSourceUrl != null,
+                suppressOpeningOverlay = isDesktop && playerSurfaceSourceUrl != null,
                 folded = fold != null,
             )
         }
     }
     Box(modifier = panelModifier) {
-        if (!usesNativePlayerChrome) {
+        if (!isDesktop) {
             RenderParty(
                 runtime = runtime,
                 panelWidth = partyPanelWidth,
@@ -2116,7 +2111,7 @@ private fun BoxScope.RenderPlaybackOverlays(
             renderedGestureFeedback = renderedGestureFeedback,
             initialLoadCompleted = initialLoadCompleted,
             pausedOverlayVisible = pausedOverlayVisible,
-            activeSkipInterval = activeSkipInterval.takeUnless { usesNativePlayerChrome },
+            activeSkipInterval = activeSkipInterval.takeUnless { isDesktop },
             skipsToPostCredits = activeSkipInterval?.internalSkipAction(skipIntervals, playbackSnapshot.durationMs)?.skipsToPostCredits == true,
             skipIntervalDismissed = skipIntervalDismissed,
             controlsVisible = controlsVisible,
@@ -2124,9 +2119,9 @@ private fun BoxScope.RenderPlaybackOverlays(
             onDismissSkipInterval = { skipIntervalDismissed = true },
             sliderEdgePadding = sliderEdgePadding,
             overlayBottomPadding = overlayBottomPadding,
-            isSeries = isSeries && !usesNativePlayerChrome,
+            isSeries = isSeries && !isDesktop,
             nextEpisodeInfo = nextEpisodeInfo,
-            showNextEpisodeCard = showNextEpisodeCard && !usesNativePlayerChrome,
+            showNextEpisodeCard = showNextEpisodeCard && !isDesktop,
             nextEpisodeAutoPlaySearching = nextEpisodeAutoPlaySearching,
             nextEpisodeAutoPlaySourceName = nextEpisodeAutoPlaySourceName,
             nextEpisodeAutoPlayCountdown = nextEpisodeAutoPlayCountdown,

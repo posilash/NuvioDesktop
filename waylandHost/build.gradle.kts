@@ -121,15 +121,8 @@ compose.desktop.application {
         // libmpv is bound through FFM rather than JNI, so no native build.
         add("--enable-native-access=ALL-UNNAMED")
         for (k in listOf(
-            "media", "libmpv", "hwdec", "realApp", "harness", "videoLog",
-            "smokePlayer", "demoFrames", "uiScale", "mpvExtra", "webChrome", "chromePage", "chromeBgRed", "paced", "noPlayerUi", "uiFps",
-            "chromeDrmDevice", "chromeFps", "chromeSoftware",
-            "chromeAlwaysOn", "chromeScaleMul",
-            // Test lever: the window size the host asks for, so chrome cost
-            // can be measured against pixel area without touching the compositor.
-            "winW", "winH", "displayFps", "vsync", "exitAfterMs", "vkClear", "vkFormat", "vkBuffers",
-            // The video on its own HDR-capable subsurface; the window stays sRGB.
-            "videoSubsurface",
+            "media", "libmpv", "hwdec", "mpvExtra", "videoLog",
+            "displayFps", "exitAfterMs", "vkFormat",
         )) {
             providers.gradleProperty("nuvio.wayland.$k").orNull
                 ?.let { add("-Dnuvio.wayland.$k=$it") }

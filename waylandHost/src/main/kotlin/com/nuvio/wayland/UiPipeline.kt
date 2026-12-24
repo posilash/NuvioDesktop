@@ -31,7 +31,7 @@ import kotlin.coroutines.CoroutineContext
  * input, render and close all happen on [thread]. Nothing else may touch the
  * scene.
  */
-class UiPipeline(private val vk: VkPresenter) {
+class UiPipeline(private val vk: VkPresenter, fps: Int) {
 
     private val lock = Object()
 
@@ -103,8 +103,7 @@ class UiPipeline(private val vk: VkPresenter) {
     @Volatile private var firstRenderError: String? = null
 
     /** Cap on scene frames per second; animations need a steady clock, not a spin. */
-    private val frameIntervalNs: Long =
-        1_000_000_000L / (System.getProperty("nuvio.wayland.uiFps")?.toIntOrNull() ?: 60)
+    private val frameIntervalNs: Long = 1_000_000_000L / fps
 
     // ---- producer API (any thread) ----
 

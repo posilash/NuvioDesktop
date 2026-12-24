@@ -47,9 +47,6 @@ object WaylandVideoBridge {
         fun setSpeed(speed: Float)
         fun setMuted(muted: Boolean)
 
-        /** Player volume as a 0..1 fraction, plus mute state. */
-        fun audioLevel(): com.nuvio.app.features.player.PlayerAudioLevel
-
         /** Set player volume as a 0..1 fraction. Does not touch mute. */
         fun setVolumeFraction(fraction: Float)
         fun setSubtitleUrl(url: String)
@@ -127,14 +124,6 @@ object WaylandVideoBridge {
     var delegate: Delegate? = null
 
     val isAvailable: Boolean get() = delegate != null
-
-    /**
-     * True when the host runs the stock web chrome (WPE) over the video. The
-     * Compose chrome then stays hidden through the usesNativePlayerChrome
-     * gate, exactly as on the stock desktop build.
-     */
-    @Volatile
-    var webChromeActive: Boolean = false
 
     /** Chrome {type,value} events, routed by the player surface. */
     @Volatile

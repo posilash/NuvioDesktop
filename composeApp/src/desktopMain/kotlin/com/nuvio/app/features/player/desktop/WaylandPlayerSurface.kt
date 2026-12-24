@@ -185,9 +185,7 @@ internal fun WaylandPlayerSurface(
         // between the two is time the player spends black. The structural
         // effect below re-pushes the identical payload a dispatch later,
         // which is a no-op for the page but keeps the dedup honest.
-        if (WaylandVideoBridge.webChromeActive) {
-            bridge.pushControlsJson(controlsState.withVolume(bridge).toControlsJson(fullscreenNow, onImageReady))
-        }
+        bridge.pushControlsJson(controlsState.withVolume(bridge).toControlsJson(fullscreenNow, onImageReady))
         // The runtime tracks whether the resume position was actually applied
         // and re-requests it until told. open() passed it to mpv above.
         if (initialPositionRequestKey != null) {
@@ -246,7 +244,6 @@ internal fun WaylandPlayerSurface(
                 positionMs = (position / 1000) * 1000,
                 bufferedPositionMs = (s.bufferedMs / 1000) * 1000,
                 playbackSpeed = s.playbackSpeed,
-                volumeLevel = s.volumeLevel,
             )
             controller.syncSubtitleTrackOverride()
             if (snapshot != lastPushed) {
@@ -288,54 +285,52 @@ internal fun WaylandPlayerSurface(
         if (playWhenReady) bridge.play() else bridge.pause()
     }
 
-    if (WaylandVideoBridge.webChromeActive) {
-        // Stock chrome mode: the page draws the controls; this side feeds it
-        // state and routes its events with exactly the stock controller's
-        // table (NativePlayerController.handlePlayerEvent).
-        val isFullscreen = com.nuvio.app.core.ui.isFullscreenActionActive()
-        // Push only on STRUCTURAL changes, exactly like stock's
-        // NativeControlsStructureKey dedup: position/duration/loading tick
-        // through playerUpdate instead. Re-pushing the whole controls JSON on
-        // every position tick made the page rebuild its DOM once a second --
-        // visible as flicker whenever the sources/episodes panes were open.
-        // Stock order (NativePlayerController.updateControls): fill the level
-        // first, then key off the filled state. Nothing in common code ever
-        // sets volumeLevel -- it is the platform's to report -- so keying off
-        // the raw state means the key never moves when the volume does, and
-        // the page keeps whatever number it was first told.
-        val stateWithVolume = controlsState.withVolume(bridge)
-        val structureKey = stateWithVolume.nativeControlsStructureKey()
-        LaunchedEffect(structureKey, isFullscreen, imagesReady) {
-            bridge.pushControlsJson(stateWithVolume.toControlsJson(isFullscreen, onImageReady))
-        }
-        DisposableEffect(Unit) {
-            WaylandVideoBridge.onChromeEvent = { type, value ->
-                when (type) {
-                    "scrubChange" -> {
-                        if (!onPlayerControlsScrubChange(value.toLong())) Unit
-                    }
-                    "scrubFinish" -> {
-                        if (!onPlayerControlsScrubFinished(value.toLong())) {
-                            bridge.seekTo(value.toLong())
-                        }
-                    }
-                    "toggleFullscreen" -> com.nuvio.app.core.ui.toggleFullscreenAction()
-                    // Hold-to-speed, unless the runtime claims it (a watch
-                    // party syncs the speed), as in stock's controller.
-                    "setPlaybackSpeed" -> {
-                        if (!onPlayerControlsEvent(type, value)) bridge.setSpeed(value.toFloat())
-                    }
-                    // The chrome sends a level, not a percentage: 1.0 is 100% and
-                    // the boosted half of the slider runs to 2.0.
-                    "volumeChange" ->
-                        bridge.setVolumeFraction(value.toFloat().coerceDesktopPlayerVolumeLevel())
-                    "volumeChangeTemporary" ->
-                        bridge.setVolumeFraction(value.toFloat().coerceDesktopPlayerVolumeLevel())
-                    else -> dispatchControlsEvent(type, value)
+    // The page draws the controls; this side feeds it
+    // state and routes its events with exactly the stock controller's
+    // table (NativePlayerController.handlePlayerEvent).
+    val isFullscreen = com.nuvio.app.core.ui.isFullscreenActionActive()
+    // Push only on STRUCTURAL changes, exactly like stock's
+    // NativeControlsStructureKey dedup: position/duration/loading tick
+    // through playerUpdate instead. Re-pushing the whole controls JSON on
+    // every position tick made the page rebuild its DOM once a second --
+    // visible as flicker whenever the sources/episodes panes were open.
+    // Stock order (NativePlayerController.updateControls): fill the level
+    // first, then key off the filled state. Nothing in common code ever
+    // sets volumeLevel -- it is the platform's to report -- so keying off
+    // the raw state means the key never moves when the volume does, and
+    // the page keeps whatever number it was first told.
+    val stateWithVolume = controlsState.withVolume(bridge)
+    val structureKey = stateWithVolume.nativeControlsStructureKey()
+    LaunchedEffect(structureKey, isFullscreen, imagesReady) {
+        bridge.pushControlsJson(stateWithVolume.toControlsJson(isFullscreen, onImageReady))
+    }
+    DisposableEffect(Unit) {
+        WaylandVideoBridge.onChromeEvent = { type, value ->
+            when (type) {
+                "scrubChange" -> {
+                    if (!onPlayerControlsScrubChange(value.toLong())) Unit
                 }
+                "scrubFinish" -> {
+                    if (!onPlayerControlsScrubFinished(value.toLong())) {
+                        bridge.seekTo(value.toLong())
+                    }
+                }
+                "toggleFullscreen" -> com.nuvio.app.core.ui.toggleFullscreenAction()
+                // Hold-to-speed, unless the runtime claims it (a watch
+                // party syncs the speed), as in stock's controller.
+                "setPlaybackSpeed" -> {
+                    if (!onPlayerControlsEvent(type, value)) bridge.setSpeed(value.toFloat())
+                }
+                // The chrome sends a level, not a percentage: 1.0 is 100% and
+                // the boosted half of the slider runs to 2.0.
+                "volumeChange" ->
+                    bridge.setVolumeFraction(value.toFloat().coerceDesktopPlayerVolumeLevel())
+                "volumeChangeTemporary" ->
+                    bridge.setVolumeFraction(value.toFloat().coerceDesktopPlayerVolumeLevel())
+                else -> dispatchControlsEvent(type, value)
             }
-            onDispose { WaylandVideoBridge.onChromeEvent = null }
         }
+        onDispose { WaylandVideoBridge.onChromeEvent = null }
     }
 
     Canvas(

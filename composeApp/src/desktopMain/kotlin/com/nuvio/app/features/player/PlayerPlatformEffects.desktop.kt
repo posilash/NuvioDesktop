@@ -70,25 +70,7 @@ actual fun togglePlayerPictureInPicture() {
 }
 
 @Composable
-internal actual fun rememberPlatformPlayerGestureController(): PlayerGestureController? {
-    // The Wayland host owns playback through mpv, whose volume/mute
-    // properties back the player's volume machinery -- feedback overlay,
-    // scroll and key bindings. The stock desktop path keeps its overlay's own
-    // volume UI and needs no controller here. Brightness stays unsupported:
-    // a desktop compositor's display brightness is not the player's to move.
-    val bridge = com.nuvio.app.features.player.desktop.WaylandVideoBridge.delegate ?: return null
-    return remember(bridge) {
-        object : PlayerGestureController {
-            override fun currentBrightness(): Float? = null
-            override fun setBrightness(level: Float): Float? = null
-            override fun currentVolume(): PlayerAudioLevel = bridge.audioLevel()
-            override fun setVolume(level: Float): PlayerAudioLevel {
-                bridge.setVolumeFraction(level)
-                return bridge.audioLevel()
-            }
-        }
-    }
-}
+internal actual fun rememberPlatformPlayerGestureController(): PlayerGestureController? = null
 
 private class DesktopKeepAwakeController : AutoCloseable {
     private var caffeinateProcess: Process? = null

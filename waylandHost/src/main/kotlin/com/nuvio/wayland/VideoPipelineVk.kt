@@ -175,9 +175,6 @@ class VideoPipelineVk(private val mpv: Mpv, private val shared: SharedDevice) {
     // -- Buffer handoff. -----------------------------------------------------
 
     private val lock = Object()
-    // Diagnostic lever: -Dnuvio.wayland.vkBuffers=1 removes rotation (and
-    // therefore every wrap-around hazard) to bisect corruption sources.
-    //
     // Five, not three. The consumer holds two at all times -- one displayed,
     // one retiring until its glDone signal lands -- so three left exactly one
     // for rendering, and mpv does not deliver at a steady 24fps: it publishes
@@ -186,9 +183,7 @@ class VideoPipelineVk(private val mpv: Mpv, private val shared: SharedDevice) {
     // further behind, and burst harder to catch up. Frames it could not place
     // were dropped -- 71 of them in ten seconds of a 1080p stream. Headroom
     // absorbs the burst instead; at 2560x1440 each buffer is ~14MB.
-    private val buffers = Array(
-        System.getProperty("nuvio.wayland.vkBuffers")?.toIntOrNull()?.coerceIn(1, 8) ?: 5,
-    ) { Buffer() }
+    private val buffers = Array(5) { Buffer() }
     private var front: Buffer? = null      // latest published, not yet taken
     private var displayed: Buffer? = null  // held by the consumer
     private var rendering: Buffer? = null  // owned by the video thread

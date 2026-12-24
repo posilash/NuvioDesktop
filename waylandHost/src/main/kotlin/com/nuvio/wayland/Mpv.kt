@@ -43,10 +43,6 @@ class Mpv private constructor(private val handle: MemorySegment, private val are
             sharedQueueLock?.unlock()
         }
 
-        /** Explicit override for testing; null leaves the config to decide. */
-        private val pacedOverride: Boolean? =
-            System.getProperty("nuvio.wayland.paced")?.toBoolean()
-
         /**
          * Blocking-paced render + swap feedback; default is free-run.
          *
@@ -59,12 +55,12 @@ class Mpv private constructor(private val handle: MemorySegment, private val are
          * either way and jpackage passes no properties.
          */
         @Volatile
-        var pacedMode: Boolean = pacedOverride == true
+        var pacedMode: Boolean = false
             private set
 
         /** Decide from the initialized core, before any render context exists. */
         fun resolvePacedMode(videoSync: String?) {
-            pacedMode = pacedOverride ?: (videoSync?.startsWith("display-") == true)
+            pacedMode = videoSync?.startsWith("display-") == true
         }
 
         const val MPV_RENDER_PARAM_INVALID = 0

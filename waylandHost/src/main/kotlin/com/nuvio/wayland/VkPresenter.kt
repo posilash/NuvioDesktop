@@ -136,8 +136,6 @@ class VkPresenter(private val window: Long) {
 
     private lateinit var instance: VkInstance
 
-    /** The video presents on its own subsurface; see [attachVideoSurface]. */
-    val videoSubsurfaceMode = System.getProperty("nuvio.wayland.videoSubsurface")?.toBoolean() ?: true
     private lateinit var physicalDevice: VkPhysicalDevice
     private lateinit var device: VkDevice
     private lateinit var queue: VkQueue
@@ -147,22 +145,10 @@ class VkPresenter(private val window: Long) {
     private var queueCount = 1
     private var presentMode = KHRSurface.VK_PRESENT_MODE_FIFO_KHR
 
-    /** Colour spaces this surface offers; empty until the swapchain is built. */
-    var offeredColorSpaces: Set<Int> = emptySet()
-        private set
-
     /** The colour space in force. */
     var swapColorSpace = TargetColorSpace.VK_SRGB_NONLINEAR
         private set
 
-    /** Assigning a different one rebuilds: colour space is fixed at creation. */
-    var targetColorSpace = TargetColorSpace.VK_SRGB_NONLINEAR
-        set(value) {
-            if (field == value) return
-            field = value
-            colorSpaceDirty = true
-        }
-    private var colorSpaceDirty = false
 
     /** Bits per colour channel, to prefer depth when a colour space needs it. */
     private fun formatDepth(format: Int): Int = when (format) {
@@ -171,12 +157,6 @@ class VkPresenter(private val window: Long) {
         64, 58 -> 10
         else -> 8
     }
-    /**
-     * Whether the host paces its own commits (vsync mode 2, the default). Read
-     * here rather than passed so the swapchain and the loop cannot disagree.
-     */
-    private val selfPaced =
-        (System.getProperty("nuvio.wayland.vsync")?.toIntOrNull() ?: 2) != 1
     private var separateQueues = false
     private var deviceName = "?"
 
@@ -218,11 +198,6 @@ class VkPresenter(private val window: Long) {
     private var frameSurface: org.jetbrains.skia.Surface? = null
     private var frameImageIndex = -1
     private var wrapFailed = false
-    private var videoWrapFailed = false
-    var videoDraws = 0L
-        private set
-    /** Distinct mpv images wrapped so far -- the pool should be small and fixed. */
-    val videoImageCount: Int get() = videoImages.size
     // Skia renders here, once, and it persists. A swapchain hands back a
     // different image each frame with undefined contents, and Compose only
     // paints when it thinks it is dirty -- so drawing straight into the
@@ -270,7 +245,7 @@ class VkPresenter(private val window: Long) {
         }
         println(
             "vk-present: $deviceName swapchain=${swapWidth}x$swapHeight " +
-                "images=${swapImages.size} mode=$modeName selfPaced=$selfPaced",
+                "images=${swapImages.size} mode=$modeName",
         )
     }
 
@@ -441,7 +416,7 @@ class VkPresenter(private val window: Long) {
             check(vkAllocateCommandBuffers(device, cbi, pb), "vkAllocateCommandBuffers")
             cmdBuf = VkCommandBuffer(pb.get(0), device)
             // A second, for the one-shot work: layer copies, layout
-            // transitions, the pixel probe. They cannot share cmdBuf, because
+            // transitions. They cannot share cmdBuf, because
             // presentGraphite submits it with a fence and returns while it is
             // still executing -- resetting it from another thread mid-flight
             // clobbers the present's own commands, which is why frames landed
@@ -489,15 +464,10 @@ class VkPresenter(private val window: Long) {
                 }
             }
 
-            // What this surface can actually carry.
-            offeredColorSpaces = (0 until fc.get(0))
-                .map { formats.get(it).colorSpace() }
-                .toSet()
-
-            // With the video on its own surface, the window is the UI alone:
+            // The video is on its own surface, so the window is the UI alone:
             // sRGB, and an 8-bit alpha so the hole over the video stays
             // transparent. A 2-bit alpha would band every fade over it.
-            if (videoSubsurfaceMode && wanted == null) {
+            if (wanted == null) {
                 for (i in 0 until fc.get(0)) {
                     val f = formats.get(i)
                     if (f.colorSpace() == TargetColorSpace.VK_SRGB_NONLINEAR &&
@@ -507,19 +477,6 @@ class VkPresenter(private val window: Long) {
                         break
                     }
                 }
-            }
-            // Deepest format offered with the wanted space; 8-bit cannot
-            // carry HDR usefully.
-            if (wanted == null && !videoSubsurfaceMode && targetColorSpace != TargetColorSpace.VK_SRGB_NONLINEAR) {
-                var best: VkSurfaceFormatKHR? = null
-                for (i in 0 until fc.get(0)) {
-                    val f = formats.get(i)
-                    if (f.colorSpace() != targetColorSpace) continue
-                    if (best == null || formatDepth(f.format()) > formatDepth(best!!.format())) {
-                        best = f
-                    }
-                }
-                if (best != null) chosen = best!!
             }
             swapColorSpace = chosen.colorSpace()
 
@@ -548,13 +505,12 @@ class VkPresenter(private val window: Long) {
             check(swapUsage and VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT != 0) {
                 "surface cannot be rendered into: usage=${caps.supportedUsageFlags()}"
             }
-            // Present mode has to agree with who is pacing. vsyncMode 2 paces
-            // commits onto the vblank grid itself -- that is what took this
-            // host from 82.5 to 165fps -- and FIFO paces them too, by blocking
-            // in acquire. Two pacers beat against each other: the cadence
+            // Present mode has to agree with who is pacing. The host paces
+            // commits onto the vblank grid itself -- that is what took it from
+            // 82.5 to 165fps -- and FIFO paces them too, by blocking in
+            // acquire. Two pacers beat against each other: the cadence
             // histogram spreads from a clean 6v/7v into 0v/1v bursts with 11v
-            // gaps, which is the judder. FIFO is the analogue of
-            // glfwSwapInterval(1), and this path wants the analogue of 0.
+            // gaps, which is the judder. FIFO is only the last resort.
             val modeCount = s.mallocInt(1)
             KHRSurface.vkGetPhysicalDeviceSurfacePresentModesKHR(
                 physicalDevice, surface, modeCount, null,
@@ -564,15 +520,11 @@ class VkPresenter(private val window: Long) {
                 physicalDevice, surface, modeCount, modes,
             )
             val availableModes = (0 until modes.capacity()).map { modes.get(it) }.toSet()
-            val wantedModes = if (selfPaced) {
-                listOf(
-                    KHRSurface.VK_PRESENT_MODE_IMMEDIATE_KHR,
-                    KHRSurface.VK_PRESENT_MODE_MAILBOX_KHR,
-                    KHRSurface.VK_PRESENT_MODE_FIFO_KHR,
-                )
-            } else {
-                listOf(KHRSurface.VK_PRESENT_MODE_FIFO_KHR)
-            }
+            val wantedModes = listOf(
+                KHRSurface.VK_PRESENT_MODE_IMMEDIATE_KHR,
+                KHRSurface.VK_PRESENT_MODE_MAILBOX_KHR,
+                KHRSurface.VK_PRESENT_MODE_FIFO_KHR,
+            )
             presentMode = wantedModes.first { it in availableModes }
             // FIFO is the only mode guaranteed to exist, so it is the only one
             // that may be asked for with two images; the others need a third to
@@ -634,13 +586,13 @@ class VkPresenter(private val window: Long) {
     }
 
     /**
-     * Opaque unless the video sits on a subsurface below the window: then the
-     * UI's hole has to let it through, which needs premultiplied alpha.
+     * Premultiplied: the video sits on a subsurface below the window, and the
+     * UI's hole has to let it through.
      */
     private fun windowCompositeAlpha(caps: VkSurfaceCapabilitiesKHR): Int {
         val premul = KHRSurface.VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR
-        if (videoSubsurfaceMode && caps.supportedCompositeAlpha() and premul != 0) return premul
-        if (videoSubsurfaceMode) println("vk-video-surface: window cannot be translucent; the video will not show")
+        if (caps.supportedCompositeAlpha() and premul != 0) return premul
+        System.err.println("vk-video-surface: window cannot be translucent; the video cannot be shown")
         return KHRSurface.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
     }
 
@@ -1026,12 +978,6 @@ class VkPresenter(private val window: Long) {
         if (gTargetMemory != VK_NULL_HANDLE) { vkFreeMemory(device, gTargetMemory, null); gTargetMemory = VK_NULL_HANDLE }
     }
 
-    // One wrap per buffer, not per frame -- keyed by generation. Keying on the VkImage handle
-    // instead is a trap: a resize makes mpv free its buffers and allocate new
-    // ones, the driver hands back the same handles, and the wrap that looks
-    // like a cache hit is a Skia image over destroyed memory. That is a device
-    // loss a few frames later, and it presents as the app vanishing mid-play.
-    private val videoImages = HashMap<Int, org.jetbrains.skia.Image>()
     /**
      * One of WebKit's buffers, imported once and reused for every frame it
      * carries. Importing per frame meant a fresh vkAllocateMemory mapping and
@@ -1412,16 +1358,6 @@ class VkPresenter(private val window: Long) {
         else -> 0
     }
 
-    /** Drop wraps for buffers mpv has already thrown away. */
-    private fun evictVideoWraps(current: Int) {
-        val stale = videoImages.keys.filter { it < current - 3 }
-        for (g in stale) videoImages.remove(g)?.close()
-    }
-
-    /** Reused, not per frame: a Paint is a native object like any other here. */
-    private val videoPaint = org.jetbrains.skia.Paint().apply {
-        blendMode = org.jetbrains.skia.BlendMode.DST_OVER
-    }
     private val backgroundPaint = org.jetbrains.skia.Paint().apply {
         color = 0xFF000000.toInt()
         blendMode = org.jetbrains.skia.BlendMode.DST_OVER
@@ -1434,77 +1370,6 @@ class VkPresenter(private val window: Long) {
 
     private val wrappedSemaphores =
         HashMap<Long, org.jetbrains.skia.gpu.graphite.BackendSemaphore>()
-
-    /**
-     * Draw one of mpv's frames onto the canvas.
-     *
-     * The image is mpv's own, on this same device, so it is sampled where it
-     * lies -- nothing is exported, imported or copied. Wrapping it needs
-     * Image.wrapBackendTexture, which Skiko does not bind; ours does.
-     */
-    fun drawVideoFrame(
-        canvas: org.jetbrains.skia.Canvas,
-        image: Long,
-        srcWidth: Int,
-        srcHeight: Int,
-        generation: Int,
-        /** The buffer's own VkFormat -- it follows the target's depth. */
-        format: Int,
-        dst: org.jetbrains.skia.Rect,
-    ): Boolean {
-        val rec = recorder ?: return false
-        if (image == VK_NULL_HANDLE || srcWidth <= 0 || srcHeight <= 0) return false
-        val wrapped = videoImages[generation] ?: run {
-            evictVideoWraps(generation)
-            val info = org.jetbrains.skia.gpu.graphite.VulkanTextureInfo(
-                format = org.jetbrains.skia.gpu.graphite.VulkanFormat(format),
-                imageUsageFlags = org.jetbrains.skia.gpu.graphite.VulkanImageUsageFlags(
-                    VideoPipelineVk.USAGE,
-                ),
-            )
-            val tex = org.jetbrains.skia.gpu.graphite.BackendTexture.makeVulkan(
-                width = srcWidth,
-                height = srcHeight,
-                textureInfo = info,
-                // mpv leaves its target images in GENERAL.
-                imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-                queueFamilyIndex = queueFamily,
-                imagePtr = image,
-            )
-            val made = org.jetbrains.skia.Image.wrapBackendTexture(
-                recorder = rec,
-                backendTexture = tex,
-                alphaType = org.jetbrains.skia.ColorAlphaType.OPAQUE,
-                colorSpace = null,
-                originTopLeft = true,
-            )
-            if (made == null) {
-                if (!videoWrapFailed) {
-                    videoWrapFailed = true
-                    System.err.println("vk-graphite: could not wrap mpv's frame as an image")
-                }
-                return false
-            }
-            videoImages[generation] = made
-            made
-        }
-        // DST_OVER, and drawn after the scene: the player screen punches its
-        // hole with BlendMode.CLEAR, so the video's place on the canvas is
-        // exactly the transparent part. Drawing it first instead -- with the
-        // scene on the same canvas rather than its own layer -- means the hole
-        // punch erases the video that was just drawn, which is why
-        // this path showed audio and a black rectangle.
-        canvas.drawImageRect(
-            wrapped,
-            org.jetbrains.skia.Rect.makeWH(srcWidth.toFloat(), srcHeight.toFloat()),
-            dst,
-            org.jetbrains.skia.SamplingMode.LINEAR,
-            videoPaint,
-            true,
-        )
-        videoDraws++
-        return true
-    }
 
     /**
      * Hand Skia's recorded work to the GPU. Runs wherever the scene lives --
@@ -1541,11 +1406,7 @@ class VkPresenter(private val window: Long) {
         )
     }
 
-    private var probeBuffer = VK_NULL_HANDLE
-    private var probeMemory = VK_NULL_HANDLE
-    private val probeTexels = 16
-
-    // ---- The video's own surface (videoSubsurfaceMode) ----------------------
+    // ---- The video's own surface -------------------------------------------
 
     private var vsSurface = VK_NULL_HANDLE
     private var vsSwapchain = VK_NULL_HANDLE
@@ -1825,14 +1686,6 @@ class VkPresenter(private val window: Long) {
         if (gTargetImage == VK_NULL_HANDLE) return
         frameCounter++
         drainRetiredChrome()
-        // Once per file, on the same path a resize takes.
-        if (colorSpaceDirty) {
-            colorSpaceDirty = false
-            println("vk-colorspace: rebuilding for $targetColorSpace")
-            rebuild()
-            destroyGraphiteTarget()
-            createGraphiteTarget(swapWidth, swapHeight)
-        }
         // Skia's drawing runs first and on the same queue, so submission order
         // alone orders the blit after it. The lock is against mpv's render
         // thread, which submits to this same queue.
@@ -2011,7 +1864,6 @@ class VkPresenter(private val window: Long) {
             // and only then the Vulkan memory underneath.
             retiredChrome.clear()
             retiredChromeBuffers.clear()
-            videoImages.clear()
             wrappedSemaphores.clear()
             closeQuietly(gSurface)
             gSurface = null

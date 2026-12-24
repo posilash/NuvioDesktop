@@ -1,29 +1,6 @@
 package com.nuvio.wayland
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Text
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
-import androidx.compose.foundation.focusable as androidxFocusable
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onKeyEvent
-import androidx.compose.ui.input.key.type
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
-import androidx.compose.ui.graphics.nativeCanvas
-import androidx.compose.ui.layout.boundsInWindow
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
-import androidx.compose.ui.unit.dp
 import org.lwjgl.glfw.GLFW.*
 import org.lwjgl.glfw.GLFWErrorCallback
 import org.lwjgl.system.MemoryUtil.NULL
@@ -32,12 +9,8 @@ import androidx.compose.ui.scene.ComposeScene
 import androidx.compose.ui.scene.CanvasLayersComposeScene
 import kotlin.system.exitProcess
 
-// Overridable so chrome cost can be measured against pixel area by launching
-// at different sizes, rather than by resizing the user's live window.
-private val INITIAL_WIDTH =
-    System.getProperty("nuvio.wayland.winW")?.toIntOrNull() ?: 1280
-private val INITIAL_HEIGHT =
-    System.getProperty("nuvio.wayland.winH")?.toIntOrNull() ?: 800
+private const val INITIAL_WIDTH = 1280
+private const val INITIAL_HEIGHT = 800
 
 /** The user's real mpv.conf: $XDG_CONFIG_HOME/mpv, ~/.config/mpv, ~/.mpv. */
 private fun userMpvConfPath(): String? {
@@ -52,21 +25,8 @@ private fun userMpvConfPath(): String? {
     return candidates.firstOrNull { java.io.File(it).isFile }
 }
 
-/**
- * Whether to compose the app rather than the input-echo harness.
- *
- * The app is the default: an installed launcher should not have to pass a flag
- * to get normal behaviour. -Dnuvio.wayland.harness=true selects the diagnostic
- * scene, and -Dnuvio.wayland.realApp=false still does too, since every script
- * and note from this port passes realApp explicitly.
- */
 /** Desktop identity. Must match the installed nuvio.desktop, or nothing matches. */
 private const val APP_ID = "nuvio"
-
-private fun runRealApp(): Boolean {
-    if (System.getProperty("nuvio.wayland.harness")?.toBoolean() == true) return false
-    return System.getProperty("nuvio.wayland.realApp")?.toBoolean() ?: true
-}
 
 /** Command line, for the deep links the app's own startup would handle. */
 private var launchArgs: Array<String> = emptyArray()
@@ -124,14 +84,10 @@ fun main(args: Array<String>) {
     val window = glfwCreateWindow(INITIAL_WIDTH, INITIAL_HEIGHT, "Nuvio", NULL, NULL)
     val waylandClipboard = WaylandClipboard(window)
     // The UI's frame clock follows the display: a fixed 60 on a 165Hz panel
-    // showed each frame for 2 or 3 refreshes in turn. -Pnuvio.wayland.uiFps
-    // still overrides; the UI only renders when something changed, so this
-    // costs nothing while idle.
-    if (System.getProperty("nuvio.wayland.uiFps") == null) {
-        val refresh = glfwGetVideoMode(glfwGetPrimaryMonitor())?.refreshRate() ?: 0
-        if (refresh > 0) System.setProperty("nuvio.wayland.uiFps", refresh.toString())
-        println("ui: frame clock ${System.getProperty("nuvio.wayland.uiFps") ?: 60}fps")
-    }
+    // showed each frame for 2 or 3 refreshes in turn. The UI only renders when
+    // something changed, so this costs nothing while idle.
+    val uiFps = glfwGetVideoMode(glfwGetPrimaryMonitor())?.refreshRate()?.takeIf { it > 0 } ?: 60
+    println("ui: frame clock ${uiFps}fps")
     if (window == NULL) {
         glfwTerminate()
         error("glfwCreateWindow failed")
@@ -143,11 +99,8 @@ fun main(args: Array<String>) {
     // Note this is AWT the event loop, not AWT the window system: no Canvas, no
     // JAWT, nothing that would drag us back onto X11.
 
-    // How the loop is paced. 2, the default, holds the commit to the refresh
-    // grid itself, which is the shape mpv uses (context_wayland.c). 1 leaves it
-    // to the swapchain's FIFO. 0 leaves it uncapped, which is how the loop's
-    // own cost was measured: 443fps, 2.2ms of work.
-    val vsyncMode = System.getProperty("nuvio.wayland.vsync")?.toIntOrNull() ?: 2
+    // The loop holds each commit to the refresh grid itself, which is the
+    // shape mpv uses (context_wayland.c).
     val vblankNs = run {
         val mon = glfwGetPrimaryMonitor()
         val hz = if (mon != NULL) glfwGetVideoMode(mon)?.refreshRate() ?: 0 else 0
@@ -160,7 +113,7 @@ fun main(args: Array<String>) {
     /** Set by the shutdown hook so a signal leaves through the normal teardown. */
     val quitRequested = java.util.concurrent.atomic.AtomicBoolean(false)
     val shutdownComplete = java.util.concurrent.CountDownLatch(1)
-    println("pace: vsyncMode=$vsyncMode vblank=${"%.2f".format(vblankNs / 1e6)}ms")
+    println("pace: vblank=${"%.2f".format(vblankNs / 1e6)}ms")
 
     // AWT ends an EDT that sits idle for a second with no window open -- this
     // host has none -- and the presenter's Graphite recorder belongs to the
@@ -181,203 +134,181 @@ fun main(args: Array<String>) {
     }
     // The video's own wl_surface, below the window: the only thing that ever
     // goes HDR. See VideoSubsurface.
-    val videoSurface: VideoSubsurface? = if (presenter.videoSubsurfaceMode) {
-        runCatching {
-            VideoSubsurface(
-                org.lwjgl.glfw.GLFWNativeWayland.glfwGetWaylandDisplay(),
-                org.lwjgl.glfw.GLFWNativeWayland.glfwGetWaylandWindow(window),
-            ).also { presenter.attachVideoSurface(org.lwjgl.glfw.GLFWNativeWayland.glfwGetWaylandDisplay(), it.surface.address()) }
-        }.onFailure { println("vk-video-surface: unavailable ($it)") }.getOrNull()
-    } else {
-        null
-    }
+    val videoSurface: VideoSubsurface? = runCatching {
+        VideoSubsurface(
+            org.lwjgl.glfw.GLFWNativeWayland.glfwGetWaylandDisplay(),
+            org.lwjgl.glfw.GLFWNativeWayland.glfwGetWaylandWindow(window),
+        ).also { presenter.attachVideoSurface(org.lwjgl.glfw.GLFWNativeWayland.glfwGetWaylandDisplay(), it.surface.address()) }
+    }.onFailure { System.err.println("vk-video-surface: unavailable ($it); the video cannot be shown") }.getOrNull()
 
-    // Optional video layer. mpv renders on its own thread, on the presenter's
-    // device, via the render API -- no embedded window, no "wid", no
-    // XComposite capture of an overlay.
+    // mpv renders on its own thread, on the presenter's device, via the
+    // render API -- no embedded window, no "wid", no XComposite capture of an
+    // overlay.
     val mediaUrl = System.getProperty("nuvio.wayland.media")
     val mpvPath = System.getProperty("nuvio.wayland.libmpv")
-    val runRealAppEarly = runRealApp()
-    var mpv: Mpv? = null
-    var pipeline: VideoPipelineVk? = null
-    var videoHost: WaylandVideoHost? = null
     val videoFrameReady = java.util.concurrent.atomic.AtomicBoolean(false)
-    if (mediaUrl != null || runRealAppEarly) {
-        if (!Mpv.load(mpvPath)) {
-            System.err.println(
-                "FAIL: could not load libmpv (nuvio.wayland.libmpv=$mpvPath) " +
-                    "-- ${Mpv.lastLoadError}",
-            )
-            exitProcess(1)
-        }
-        mpv = Mpv.create().apply {
-            // NuvioLinux's config scheme, adopted because it is the better
-            // one: parse the user's ACTUAL mpv.conf explicitly with
-            // mpv_load_config_file -- at a moment we choose -- then apply the
-            // embedding invariants after it, so they always win. No config=yes
-            // trap (that file is parsed at initialize() and silently
-            // overwrites earlier API sets), no separate app-specific conf.
-            setOption("config", "no")
-            setOption("load-scripts", "no")
-            setOption("terminal", "yes")
-            setOption("msg-level", "all=info")
-            // Defaults the user's conf may override:
-            setOption("hwdec", "auto")
-            if (!runRealAppEarly) setOption("audio", "no")
-            if (System.getProperty("nuvio.wayland.videoLog")?.toBoolean() == true) {
-                setOption("msg-level", "all=v")
-                // Timestamps on mpv's own lines, so its startup phases can be
-                // lined up against the host's [session] traces.
-                setOption("msg-time", "yes")
-            }
-            val userConf = userMpvConfPath()
-            if (userConf != null) {
-                val ok = loadConfigFile(userConf)
-                println("mpv config: $userConf ${if (ok) "loaded" else "FAILED"}")
-            } else {
-                // NuvioLinux's built-in defaults, which it applies for exactly
-                // this case: a user config is taken wholesale, and without one
-                // the player would otherwise run on stock mpv defaults. Its
-                // terminal and msg-level are left out -- this host logs through
-                // them, and videoLog already decides how loud that is.
-                println("mpv config: none found, applying built-in defaults")
-                // Preferences, not invariants: an option this mpv does not
-                // have is skipped rather than fatal. NuvioLinux also sets
-                // vd-queue-min-bytes, which no mpv has -- the real queue
-                // options are enable/max-secs/max-bytes/max-samples -- and
-                // never notices because it ignores the return.
-                for ((name, value) in listOf(
-                    "cache" to "yes",
-                    "cache-secs" to "300",
-                    "demuxer-max-bytes" to "500M",
-                    "demuxer-max-back-bytes" to "100M",
-                    "keep-open" to "no",
-                    "audio-file-auto" to "no",
-                    "sub-auto" to "no",
-                    "osd-level" to "0",
-                    "input-default-bindings" to "no",
-                    "input-vo-keyboard" to "no",
-                    "video-sync" to "display-resample",
-                    "video-sync-max-video-change" to "5",
-                    // Frame queue: smooths out decode bursts.
-                    "vd-queue-enable" to "yes",
-                    "vd-queue-max-bytes" to "50000000",
-                    "vd-queue-max-samples" to "30",
-                )) {
-                    runCatching { setOption(name, value) }
-                        .onFailure { println("mpv default $name skipped: ${it.message}") }
-                }
-            }
-            // Embedding invariants, applied after the user config so no
-            // config can break the player (same set NuvioLinux enforces):
-            // vo=libmpv (a user vo opens mpv's own window), force-window=no,
-            // idle=yes (a conf-driven core quit would strand the session),
-            // and no watch-later (the app manages resume itself).
-            setOption("vo", "libmpv")
-            setOption("force-window", "no")
-            setOption("idle", "yes")
-            setOption("save-position-on-quit", "no")
-            // Keep the video when an audio track fails to initialise (a
-            // missing ClearKey audio key, say), as stock's bridge does, so the
-            // app can offer to play without audio.
-            setOption("stop-playback-on-init-failure", "no")
-            // The chrome's volume slider runs to 200%, so mpv's default ceiling
-            // of 100 would silently clamp the boosted half of its range.
-            setOption("volume-max", "200")
-            // The host presents only when something changed, so when the UI
-            // is static mpv's swap feedback sees frame-rate cadence, not
-            // vsync cadence. Left to estimate the display rate from that,
-            // mpv concluded "display FPS: 12", paced its renders to it, and
-            // locked a death spiral (renders slow -> presents slow -> the
-            // estimate stays low; measured as 14fps presents and hundreds of
-            // dropped frames whenever startup jitter seeded a low estimate).
-            // Tell it the real refresh rate instead.
-            // Free-run does not need the hint, but without it mpv has no
-            // display clock at all: no "Refresh Rate (specified)" in its
-            // stats, video-sync stuck on audio, and A-V reported as residual
-            // drift rather than driven to zero. GLFW reads the mode from the
-            // system, so this is the monitor's real rate, not a guess.
-            // -Pnuvio.wayland.displayFps=0 turns it off again.
-            run {
-                val mon = glfwGetPrimaryMonitor()
-                val detected =
-                    if (mon != NULL) glfwGetVideoMode(mon)?.refreshRate() ?: 0 else 0
-                val hz = System.getProperty("nuvio.wayland.displayFps")?.toIntOrNull() ?: detected
-                if (hz > 0) {
-                    setOption("display-fps-override", hz.toString())
-                    println("mpv display-fps-override=$hz (monitor reports $detected)")
-                }
-            }
-            System.getProperty("nuvio.wayland.hwdec")?.let { setOption("hwdec", it) }
-            initialize()
-            // Now the config has been parsed, so video-sync is whatever the
-            // user actually set. Nothing has created a render context yet,
-            // which is the last moment this can be decided.
-            val videoSync = getProperty("video-sync")
-            Mpv.resolvePacedMode(videoSync)
-            println(
-                "mpv render: " + if (Mpv.pacedMode) {
-                    "advanced control (video-sync=$videoSync) -- a stalled " +
-                        "render is fatal here, not a repeated frame"
-                } else {
-                    "free-run (video-sync=$videoSync)"
-                },
-            )
-            // Event loop owns the queue; observed properties feed the state
-            // cache. Log forwarding rides the same thread under videoLog.
-            for (prop in WaylandVideoHost.OBSERVED_PROPERTIES) observeProperty(prop)
-            startEventLoop(
-                if (System.getProperty("nuvio.wayland.videoLog")?.toBoolean() == true) {
-                    { line: String -> println(line) }
-                } else {
-                    null
-                },
-            )
-            if (System.getProperty("nuvio.wayland.videoLog")?.toBoolean() == true) {
-                requestLogMessages("v")
-            }
-        }
-        // mpv renders on the presenter's own device, so its frames, the scene
-        // and the swapchain share one VkDevice and nothing is exported.
-        pipeline = VideoPipelineVk(mpv!!, presenter.sharedDevice()).apply {
-            onFrame = {
-                videoFrameReady.set(true)
-                glfwPostEmptyEvent()
-            }
-            start()
-        }
-        // The render context is created on the pipeline's thread; loading a
-        // file before it exists makes video-output init fail.
-        pipeline!!.awaitReady()
-        System.getProperty("nuvio.wayland.mpvExtra")?.split(';')?.forEach { kv ->
-            val (k, v) = kv.split('=', limit = 2)
-            mpv!!.setProperty(k, v)
-            println("mpvExtra: $k=$v")
-        }
-        if (mediaUrl != null) mpv!!.command("loadfile", mediaUrl)
-        println("mpv render context: ${Mpv.MPV_RENDER_API_TYPE_VULKAN} (video thread)")
-        // Hand the app a video sink so its player surface stops reaching
-        // for SwingPanel, which needs an AWT-backed scene we do not have.
-        videoHost = WaylandVideoHost(mpv!!, pipeline!!)
-        if (runRealAppEarly) {
-            com.nuvio.app.features.player.desktop.WaylandVideoBridge.delegate = videoHost
-            if (System.getProperty("nuvio.wayland.noPlayerUi")?.toBoolean() == true) {
-                // Diagnostic: tell the app the platform owns the player
-                // chrome (so Compose draws none) without starting the web
-                // chrome either -- video with no controls at all, to see
-                // what the video path does with nothing drawn over it.
-                com.nuvio.app.features.player.desktop.WaylandVideoBridge.webChromeActive = true
-                println("player UI: DISABLED (no compose chrome, no web chrome)")
-            }
-            println("video bridge: installed")
-        }
-        if (mediaUrl != null) videoHost!!.markLoaded()
+    if (!Mpv.load(mpvPath)) {
+        System.err.println(
+            "FAIL: could not load libmpv (nuvio.wayland.libmpv=$mpvPath) " +
+                "-- ${Mpv.lastLoadError}",
+        )
+        exitProcess(1)
     }
+    val mpv = Mpv.create().apply {
+        // NuvioLinux's config scheme, adopted because it is the better
+        // one: parse the user's ACTUAL mpv.conf explicitly with
+        // mpv_load_config_file -- at a moment we choose -- then apply the
+        // embedding invariants after it, so they always win. No config=yes
+        // trap (that file is parsed at initialize() and silently
+        // overwrites earlier API sets), no separate app-specific conf.
+        setOption("config", "no")
+        setOption("load-scripts", "no")
+        setOption("terminal", "yes")
+        setOption("msg-level", "all=info")
+        // Defaults the user's conf may override:
+        setOption("hwdec", "auto")
+        if (System.getProperty("nuvio.wayland.videoLog")?.toBoolean() == true) {
+            setOption("msg-level", "all=v")
+            // Timestamps on mpv's own lines, so its startup phases can be
+            // lined up against the host's [session] traces.
+            setOption("msg-time", "yes")
+        }
+        val userConf = userMpvConfPath()
+        if (userConf != null) {
+            val ok = loadConfigFile(userConf)
+            println("mpv config: $userConf ${if (ok) "loaded" else "FAILED"}")
+        } else {
+            // NuvioLinux's built-in defaults, which it applies for exactly
+            // this case: a user config is taken wholesale, and without one
+            // the player would otherwise run on stock mpv defaults. Its
+            // terminal and msg-level are left out -- this host logs through
+            // them, and videoLog already decides how loud that is.
+            println("mpv config: none found, applying built-in defaults")
+            // Preferences, not invariants: an option this mpv does not
+            // have is skipped rather than fatal. NuvioLinux also sets
+            // vd-queue-min-bytes, which no mpv has -- the real queue
+            // options are enable/max-secs/max-bytes/max-samples -- and
+            // never notices because it ignores the return.
+            for ((name, value) in listOf(
+                "cache" to "yes",
+                "cache-secs" to "300",
+                "demuxer-max-bytes" to "500M",
+                "demuxer-max-back-bytes" to "100M",
+                "keep-open" to "no",
+                "audio-file-auto" to "no",
+                "sub-auto" to "no",
+                "osd-level" to "0",
+                "input-default-bindings" to "no",
+                "input-vo-keyboard" to "no",
+                "video-sync" to "display-resample",
+                "video-sync-max-video-change" to "5",
+                // Frame queue: smooths out decode bursts.
+                "vd-queue-enable" to "yes",
+                "vd-queue-max-bytes" to "50000000",
+                "vd-queue-max-samples" to "30",
+            )) {
+                runCatching { setOption(name, value) }
+                    .onFailure { println("mpv default $name skipped: ${it.message}") }
+            }
+        }
+        // Embedding invariants, applied after the user config so no
+        // config can break the player (same set NuvioLinux enforces):
+        // vo=libmpv (a user vo opens mpv's own window), force-window=no,
+        // idle=yes (a conf-driven core quit would strand the session),
+        // and no watch-later (the app manages resume itself).
+        setOption("vo", "libmpv")
+        setOption("force-window", "no")
+        setOption("idle", "yes")
+        setOption("save-position-on-quit", "no")
+        // Keep the video when an audio track fails to initialise (a
+        // missing ClearKey audio key, say), as stock's bridge does, so the
+        // app can offer to play without audio.
+        setOption("stop-playback-on-init-failure", "no")
+        // The chrome's volume slider runs to 200%, so mpv's default ceiling
+        // of 100 would silently clamp the boosted half of its range.
+        setOption("volume-max", "200")
+        // The host presents only when something changed, so when the UI
+        // is static mpv's swap feedback sees frame-rate cadence, not
+        // vsync cadence. Left to estimate the display rate from that,
+        // mpv concluded "display FPS: 12", paced its renders to it, and
+        // locked a death spiral (renders slow -> presents slow -> the
+        // estimate stays low; measured as 14fps presents and hundreds of
+        // dropped frames whenever startup jitter seeded a low estimate).
+        // Tell it the real refresh rate instead.
+        // Free-run does not need the hint, but without it mpv has no
+        // display clock at all: no "Refresh Rate (specified)" in its
+        // stats, video-sync stuck on audio, and A-V reported as residual
+        // drift rather than driven to zero. GLFW reads the mode from the
+        // system, so this is the monitor's real rate, not a guess.
+        // -Pnuvio.wayland.displayFps=0 turns it off again.
+        run {
+            val mon = glfwGetPrimaryMonitor()
+            val detected =
+                if (mon != NULL) glfwGetVideoMode(mon)?.refreshRate() ?: 0 else 0
+            val hz = System.getProperty("nuvio.wayland.displayFps")?.toIntOrNull() ?: detected
+            if (hz > 0) {
+                setOption("display-fps-override", hz.toString())
+                println("mpv display-fps-override=$hz (monitor reports $detected)")
+            }
+        }
+        System.getProperty("nuvio.wayland.hwdec")?.let { setOption("hwdec", it) }
+        initialize()
+        // Now the config has been parsed, so video-sync is whatever the
+        // user actually set. Nothing has created a render context yet,
+        // which is the last moment this can be decided.
+        val videoSync = getProperty("video-sync")
+        Mpv.resolvePacedMode(videoSync)
+        println(
+            "mpv render: " + if (Mpv.pacedMode) {
+                "advanced control (video-sync=$videoSync) -- a stalled " +
+                    "render is fatal here, not a repeated frame"
+            } else {
+                "free-run (video-sync=$videoSync)"
+            },
+        )
+        // Event loop owns the queue; observed properties feed the state
+        // cache. Log forwarding rides the same thread under videoLog.
+        for (prop in WaylandVideoHost.OBSERVED_PROPERTIES) observeProperty(prop)
+        startEventLoop(
+            if (System.getProperty("nuvio.wayland.videoLog")?.toBoolean() == true) {
+                { line: String -> println(line) }
+            } else {
+                null
+            },
+        )
+        if (System.getProperty("nuvio.wayland.videoLog")?.toBoolean() == true) {
+            requestLogMessages("v")
+        }
+    }
+    // mpv renders on the presenter's own device, so its frames, the scene
+    // and the swapchain share one VkDevice and nothing is exported.
+    val pipeline = VideoPipelineVk(mpv, presenter.sharedDevice()).apply {
+        onFrame = {
+            videoFrameReady.set(true)
+            glfwPostEmptyEvent()
+        }
+        start()
+    }
+    // The render context is created on the pipeline's thread; loading a
+    // file before it exists makes video-output init fail.
+    pipeline.awaitReady()
+    System.getProperty("nuvio.wayland.mpvExtra")?.split(';')?.forEach { kv ->
+        val (k, v) = kv.split('=', limit = 2)
+        mpv.setProperty(k, v)
+        println("mpvExtra: $k=$v")
+    }
+    if (mediaUrl != null) mpv.command("loadfile", mediaUrl)
+    println("mpv render context: ${Mpv.MPV_RENDER_API_TYPE_VULKAN} (video thread)")
+    // Hand the app a video sink so its player surface stops reaching
+    // for SwingPanel, which needs an AWT-backed scene we do not have.
+    val videoHost = WaylandVideoHost(mpv, pipeline)
+    com.nuvio.app.features.player.desktop.WaylandVideoBridge.delegate = videoHost
+    if (mediaUrl != null) videoHost.markLoaded()
 
     var width = INITIAL_WIDTH
     var height = INITIAL_HEIGHT
 
-    var frames by mutableStateOf(0)
+    var frames = 0L
     val videoLog = System.getProperty("nuvio.wayland.videoLog")?.toBoolean() ?: false
 
     // Density must be the output's real scale, not 1: Compose sizes everything
@@ -392,17 +323,11 @@ fun main(args: Array<String>) {
         glfwGetFramebufferSize(window, fw, fh)
         glfwGetWindowContentScale(window, cx, cy)
         val scale = if (ww[0] > 0) fw[0].toFloat() / ww[0] else 1f
-        // Optional override for comparing UI sizing: the stock build runs
-        // XWayland at density 1 regardless of the output's real scale, so its
-        // UI is smaller than any native-scale app. -Pnuvio.wayland.uiScale=1.0
-        // reproduces that look; unset means the display's true scale.
-        val override = System.getProperty("nuvio.wayland.uiScale")?.toFloatOrNull()
         println(
             "[wayland-scale] window=${ww[0]}x${wh[0]} fb=${fw[0]}x${fh[0]} " +
-                "contentScale=${cx[0]} -> density=${override ?: scale}" +
-                if (override != null) " (override)" else "",
+                "contentScale=${cx[0]} -> density=$scale",
         )
-        return override ?: scale
+        return scale
     }
 
     val initialScale = currentScale()
@@ -435,7 +360,7 @@ fun main(args: Array<String>) {
     // back to it: everything Compose launches -- effects, animations,
     // recomposition -- then runs on the one thread that is allowed to touch the
     // scene. MainUIDispatcher/the EDT is out of the picture entirely.
-    val uiPipeline = UiPipeline(presenter)
+    val uiPipeline = UiPipeline(presenter, uiFps)
     uiPipeline.onFrame = {
         uiFrameReady.set(true)
         // Wake the host loop even if it is idle in glfwWaitEventsTimeout.
@@ -458,94 +383,17 @@ fun main(args: Array<String>) {
     fun onSceneThread(block: () -> Unit) = uiPipeline.post(block)
     fun onSceneThreadAndWait(block: () -> Unit) = uiPipeline.invokeAndWait(block)
 
-    val runRealApp = runRealApp()
-    // Drives the app's own player surface directly, so playback can be
-    // exercised without clicking through the UI. Mirrors Main.kt's
-    // smokePlayerUrl harness.
-    val smokePlayerUrl = System.getProperty("nuvio.wayland.smokePlayer")
     onSceneThreadAndWait {
-    if (runRealApp) {
         // The preamble Main.kt runs before showing its window: QuickJS for
         // plugins, the URI handler, launch args, cached profiles, Discord.
         // What it leaves out, and why, is documented there.
         com.nuvio.app.startDesktopRuntimeWithoutWindow(launchArgs)
-        if (smokePlayerUrl != null) {
-            scene.setContent {
-                com.nuvio.app.core.ui.NuvioTheme {
-                    com.nuvio.app.features.player.PlatformPlayerSurface(
-                        sourceUrl = smokePlayerUrl,
-                        modifier = Modifier.fillMaxSize(),
-                        onControllerReady = {},
-                        onSnapshot = {},
-                        onError = { println("player error: $it") },
-                    )
-                }
-            }
-            println("content: player smoke harness")
-        } else {
-            scene.setContent {
-                @Suppress("DEPRECATION")
-                androidx.compose.runtime.CompositionLocalProvider(
-                    androidx.compose.ui.platform.LocalClipboardManager provides waylandClipboard.manager,
-                ) { com.nuvio.app.App() }
-            }
-            println("content: real Nuvio app")
-        }
-    } else {
         scene.setContent {
-            // Echoes what Compose itself receives, which is the only proof that
-            // input survives the whole GLFW -> InputRouter -> scene path. The
-            // router's own counters stop at "we called sendPointerEvent".
-            val focusRequester = androidx.compose.runtime.remember {
-                androidx.compose.ui.focus.FocusRequester()
-            }
-            androidx.compose.runtime.LaunchedEffect(Unit) {
-                runCatching { focusRequester.requestFocus() }
-            }
-            Box(
-                Modifier.fillMaxSize()
-                    .focusRequester(focusRequester)
-                    .androidxFocusable()
-                    .onKeyEvent { e ->
-                        println("[wayland-input] compose key: ${e.key} ${e.type}")
-                        true
-                    }
-                    .pointerInput(Unit) {
-                        awaitPointerEventScope {
-                            while (true) {
-                                val ev = awaitPointerEvent()
-                                // Moves would flood; presses are the signal.
-                                if (ev.type != androidx.compose.ui.input.pointer.PointerEventType.Move) {
-                                    val at = ev.changes.firstOrNull()?.position
-                                    println("[wayland-input] compose pointer: ${ev.type} at $at")
-                                }
-                            }
-                        }
-                    },
-            ) {
-                val vh = videoHost
-                if (vh != null) {
-                    androidx.compose.foundation.Canvas(
-                        Modifier.fillMaxSize()
-                            .onGloballyPositioned { coords ->
-                                val b = coords.boundsInWindow()
-                                vh.setVideoRect(b.left, b.top, b.width, b.height)
-                            },
-                    ) {
-                        drawIntoCanvas { c ->
-                            vh.drawVideo(c.nativeCanvas, size.width, size.height)
-                        }
-                    }
-                }
-                Column(Modifier.padding(32.dp)) {
-                    Text("Compose on Wayland, without AWT", color = Color(0xFFE0E0E0))
-                    Text("GLFW platform: $platformName", color = Color(0xFF9AD29A))
-                    Text("frames: $frames", color = Color(0xFF9AA0D2))
-                }
-            }
+            @Suppress("DEPRECATION")
+            androidx.compose.runtime.CompositionLocalProvider(
+                androidx.compose.ui.platform.LocalClipboardManager provides waylandClipboard.manager,
+            ) { com.nuvio.app.App() }
         }
-        println("content: demo")
-    }
     }
 
     // The app's fullscreen button resolves through DesktopAppFullscreen, whose
@@ -557,17 +405,15 @@ fun main(args: Array<String>) {
     val fullscreenRequests = java.util.concurrent.ConcurrentLinkedQueue<java.util.concurrent.CountDownLatch>()
     var windowedX = 0; var windowedY = 0
     var windowedW = INITIAL_WIDTH; var windowedH = INITIAL_HEIGHT
-    if (runRealAppEarly) {
-        com.nuvio.app.features.player.desktop.WaylandVideoBridge.registerFullscreenToggle(
-            handler = {
-                val latch = java.util.concurrent.CountDownLatch(1)
-                fullscreenRequests.add(latch)
-                glfwPostEmptyEvent()
-                latch.await(2, java.util.concurrent.TimeUnit.SECONDS)
-            },
-            isFullscreen = { fullscreenApplied.get() },
-        )
-    }
+    com.nuvio.app.features.player.desktop.WaylandVideoBridge.registerFullscreenToggle(
+        handler = {
+            val latch = java.util.concurrent.CountDownLatch(1)
+            fullscreenRequests.add(latch)
+            glfwPostEmptyEvent()
+            latch.await(2, java.util.concurrent.TimeUnit.SECONDS)
+        },
+        isFullscreen = { fullscreenApplied.get() },
+    )
     // Cursor, applied on this thread: GLFW's cursor calls are main-thread only.
     // The shape is the chrome's CSS cursor, which WebKit reports on the GLib
     // thread. Visibility is ours: WebKit only reports a cursor on pointer
@@ -583,7 +429,7 @@ fun main(args: Array<String>) {
         val name = when {
             // Outside playback the page is not on screen; whatever it last
             // asked for must not leave the app's own screens without a pointer.
-            videoHost?.hasFile != true -> "default"
+            !videoHost.hasFile -> "default"
             cursorIdleHidden.get() -> "none"
             else -> pageCursor.get()
         }
@@ -632,22 +478,9 @@ fun main(args: Array<String>) {
         }
     }
 
-    // Milestone harness for the web chrome: bring WPE up against the real
-    // controls page and count exported frames. Compositing and input arrive
-    // in later stages; this proves the engine half.
+    // The player controls: upstream's controls page, rendered by WPE.
     var wpeChrome: com.nuvio.wayland.wpe.WpeChrome? = null
-    var chromeLayer: ChromeLayer? = null
     var chromeShown = true
-    // Defeats the activity gate so chrome cost can be measured against rolling
-    // video. Diagnostic only; the gate's real semantics are untouched.
-    val chromeAlwaysOn = System.getProperty("nuvio.wayland.chromeAlwaysOn")?.toBoolean() ?: false
-    // Multiplies the chrome's device scale factor, so WebKit rasters and
-    // exports a LARGER buffer while the window stays exactly where it is.
-    // Purely a measurement lever: under a tiling compositor the window size
-    // is not ours to choose, and driving the compositor to get one is off
-    // limits, but chrome cost has to be shown against pixel area somehow.
-    val chromeScaleMul =
-        System.getProperty("nuvio.wayland.chromeScaleMul")?.toFloatOrNull() ?: 1f
     // Nanotime until which the chrome layer is considered active. The linux
     // branch's rule, copied: composite only while loading/paused/interacting
     // (plus fade grace) -- "normal watching pays nothing".
@@ -656,108 +489,95 @@ fun main(args: Array<String>) {
     // where this session's state is pushed into the page, and opens when the
     // layer holds a frame painted from it. See WpeChrome's reveal gate.
     var chromeEpochSeen = 0L
-    // The stock web chrome is the player UI: it renders on the GPU, costs
-    // ~0.09ms a frame regardless of window size, and leaves Compose with
-    // nothing to draw during playback. -Pnuvio.wayland.webChrome=false falls
-    // back to Compose-drawn controls.
-    if (System.getProperty("nuvio.wayland.webChrome")?.toBoolean() != false) {
-        // Resolve the page against the repo root regardless of working dir.
-        // An installed build has no repo, so the override is checked first --
-        // looking for the source tree and failing before reading it left the
-        // packaged host dead on arrival.
-        // The app's own exporter: it unpacks the page to a versioned cache with
-        // the @font-face rules and the JetBrains Sans faces substituted in.
-        // Reading controls.css off the source tree instead left the
-        // __NUVIO_PLAYER_FONT_FACES__ placeholder unreplaced, so the chrome
-        // rendered in fallback fonts.
-        val pageUri = System.getProperty("nuvio.wayland.chromePage")
-            ?: com.nuvio.app.desktopControlsPageUrl()
-        wpeChrome = com.nuvio.wayland.wpe.WpeChrome(
-            width = INITIAL_WIDTH,
-            height = INITIAL_HEIGHT,
-            drmDevice = System.getProperty("nuvio.wayland.chromeDrmDevice")
-                ?: com.nuvio.wayland.wpe.WpeChrome.renderNodeFor(presenter.pciVendorId, presenter.pciDeviceId),
-            onMessage = { json ->
-                // {type,value} in either field order; value optional.
-                val type = Regex("\u0022type\u0022[ \t]*:[ \t]*\u0022([^\u0022]*)\u0022")
-                    .find(json)?.groupValues?.get(1)
-                val value = Regex("\u0022value\u0022[ \t]*:[ \t]*(-?[0-9.]+)")
-                    .find(json)?.groupValues?.get(1)?.toDoubleOrNull() ?: 0.0
-                if (type != null) {
-                    if (System.getProperty("nuvio.wayland.videoLog")?.toBoolean() == true) {
-                        println("[wpe] event: $type=$value")
-                    }
-                    // The linux branch's overlayActive latch, verbatim: the
-                    // page's own signals say when the chrome is on screen.
-                    when (type) {
-                        "keepChromeVisible", "cursorActivity", "toggleChrome",
-                        "controlsReady" ->
-                            chromeActiveUntilNs.set(System.nanoTime() + 5_000_000_000L)
-                        "hideChrome" ->
-                            // Fade grace: the hide animation still needs frames.
-                            // Clamped, never extended -- the page runs its own
-                            // auto-hide timer, and when the host's activity
-                            // window expires first the chrome is already gone by
-                            // the time this arrives. A plain set() then revives
-                            // it for 600ms, which is the flash a second or two
-                            // after it correctly disappears. "Please hide" must
-                            // never grant more visibility than is already owed.
-                            chromeActiveUntilNs.updateAndGet { current ->
-                                minOf(current, System.nanoTime() + 600_000_000L)
-                            }
-                    }
-                    if (type == "controlsReady") {
-                        // A fresh page context. Everything painted before it
-                        // belongs to a page that no longer exists, so the gate
-                        // shuts and is re-armed from here.
-                        wpeChrome?.closeReveal()
-                        // Only feed a page that has a session to show. The
-                        // controls page starts with isLoading=true and shows
-                        // its opening overlay while `!hasReceivedPlayerControls`
-                        // -- and receiving ANY controls JSON clears that flag,
-                        // so a warm-up push is what makes a fresh page render
-                        // controls instead of the overlay.
-                        if (videoHost?.hasFile == true) {
-                            // Re-arms on the push, so the reveal waits for a
-                            // frame painted from THIS session's state. Covers
-                            // the race where the session's own push landed on
-                            // a page that had not finished loading.
-                            videoHost?.flushControlsToChrome()
-                        } else {
-                            // No session to feed: the page's own paint is all
-                            // there will be (host-only chrome).
-                            wpeChrome?.armReveal()
+    // It renders on the GPU, costs ~0.09ms a frame regardless of window size,
+    // and leaves Compose with nothing to draw during playback.
+    // The app's own exporter: it unpacks the page to a versioned cache with
+    // the @font-face rules and the JetBrains Sans faces substituted in.
+    // Reading controls.css off the source tree instead left the
+    // __NUVIO_PLAYER_FONT_FACES__ placeholder unreplaced, so the chrome
+    // rendered in fallback fonts.
+    val pageUri = com.nuvio.app.desktopControlsPageUrl()
+    wpeChrome = com.nuvio.wayland.wpe.WpeChrome(
+        width = INITIAL_WIDTH,
+        height = INITIAL_HEIGHT,
+        drmDevice = com.nuvio.wayland.wpe.WpeChrome.renderNodeFor(presenter.pciVendorId, presenter.pciDeviceId),
+        onMessage = { json ->
+            // {type,value} in either field order; value optional.
+            val type = Regex("\u0022type\u0022[ \t]*:[ \t]*\u0022([^\u0022]*)\u0022")
+                .find(json)?.groupValues?.get(1)
+            val value = Regex("\u0022value\u0022[ \t]*:[ \t]*(-?[0-9.]+)")
+                .find(json)?.groupValues?.get(1)?.toDoubleOrNull() ?: 0.0
+            if (type != null) {
+                if (System.getProperty("nuvio.wayland.videoLog")?.toBoolean() == true) {
+                    println("[wpe] event: $type=$value")
+                }
+                // The linux branch's overlayActive latch, verbatim: the
+                // page's own signals say when the chrome is on screen.
+                when (type) {
+                    "keepChromeVisible", "cursorActivity", "toggleChrome",
+                    "controlsReady" ->
+                        chromeActiveUntilNs.set(System.nanoTime() + 5_000_000_000L)
+                    "hideChrome" ->
+                        // Fade grace: the hide animation still needs frames.
+                        // Clamped, never extended -- the page runs its own
+                        // auto-hide timer, and when the host's activity
+                        // window expires first the chrome is already gone by
+                        // the time this arrives. A plain set() then revives
+                        // it for 600ms, which is the flash a second or two
+                        // after it correctly disappears. "Please hide" must
+                        // never grant more visibility than is already owed.
+                        chromeActiveUntilNs.updateAndGet { current ->
+                            minOf(current, System.nanoTime() + 600_000_000L)
                         }
-                    }
-                    java.awt.EventQueue.invokeLater {
-                        com.nuvio.app.features.player.desktop.WaylandVideoBridge
-                            .onChromeEvent?.invoke(type, value)
+                }
+                if (type == "controlsReady") {
+                    // A fresh page context. Everything painted before it
+                    // belongs to a page that no longer exists, so the gate
+                    // shuts and is re-armed from here.
+                    wpeChrome?.closeReveal()
+                    // Only feed a page that has a session to show. The
+                    // controls page starts with isLoading=true and shows
+                    // its opening overlay while `!hasReceivedPlayerControls`
+                    // -- and receiving ANY controls JSON clears that flag,
+                    // so a warm-up push is what makes a fresh page render
+                    // controls instead of the overlay.
+                    if (videoHost.hasFile) {
+                        // Re-arms on the push, so the reveal waits for a
+                        // frame painted from THIS session's state. Covers
+                        // the race where the session's own push landed on
+                        // a page that had not finished loading.
+                        videoHost.flushControlsToChrome()
+                    } else {
+                        // No session to feed: the page's own paint is all
+                        // there will be (host-only chrome).
+                        wpeChrome?.armReveal()
                     }
                 }
-            },
-        ).also { chrome ->
-            chrome.start(pageUri)
-        }
-        videoHost?.chrome = wpeChrome
-        // Chrome frames are consumed on the PRESENTING thread, not the UI one.
-        //
-        // The UI thread rasterizes Compose, and a Compose frame is not
-        // bounded: measured at 370ms on a screen with many dated items, all of
-        // it inside scene.render(). Adopting chrome frames there meant the
-        // controls froze for exactly as long, even though the chrome's own
-        // work is 0.09ms. The AWT build never showed this because its chrome
-        // is a separate GTK window that Compose cannot stall.
-        chromeLayer = ChromeLayer(wpeChrome!!, presenter)
-        wpeChrome!!.onFrame = { glfwPostEmptyEvent() }
-        wpeChrome!!.onCursor = { name ->
-            if (pageCursor.getAndSet(name) != name) {
-                cursorDirty.set(true)
-                glfwPostEmptyEvent()
+                java.awt.EventQueue.invokeLater {
+                    com.nuvio.app.features.player.desktop.WaylandVideoBridge
+                        .onChromeEvent?.invoke(type, value)
+                }
             }
-        }
-        if (runRealAppEarly) {
-            com.nuvio.app.features.player.desktop.WaylandVideoBridge.webChromeActive = true
-            println("web chrome: ACTIVE (stock controls.html via WPE)")
+        },
+    ).also { chrome ->
+        chrome.start(pageUri)
+    }
+    videoHost.chrome = wpeChrome
+    // Chrome frames are consumed on the PRESENTING thread, not the UI one.
+    //
+    // The UI thread rasterizes Compose, and a Compose frame is not
+    // bounded: measured at 370ms on a screen with many dated items, all of
+    // it inside scene.render(). Adopting chrome frames there meant the
+    // controls froze for exactly as long, even though the chrome's own
+    // work is 0.09ms. The AWT build never showed this because its chrome
+    // is a separate GTK window that Compose cannot stall.
+    val chrome = wpeChrome
+    val chromeLayer = ChromeLayer(chrome, presenter)
+    chrome.onFrame = { glfwPostEmptyEvent() }
+    chrome.onCursor = { name ->
+        if (pageCursor.getAndSet(name) != name) {
+            cursorDirty.set(true)
+            glfwPostEmptyEvent()
         }
     }
 
@@ -769,14 +589,14 @@ fun main(args: Array<String>) {
     // Only while something is playing: off the player these are plain Back and
     // Forward, and MainAppContent already pops the back stack on one of them.
     input.onThumbButton = { type ->
-        if (videoHost?.hasFile == true) {
+        if (videoHost.hasFile) {
             java.awt.EventQueue.invokeLater {
                 com.nuvio.app.features.player.desktop.WaylandVideoBridge
                     .onChromeEvent?.invoke(type, 0.0)
             }
         }
     }
-    wpeChrome?.let { c ->
+    wpeChrome.let { c ->
         input.chrome = c
         // Long enough for the page's 1400ms toast and its fade. Compositing a
         // page whose controls are hidden draws only the toast, so this shows
@@ -807,7 +627,6 @@ fun main(args: Array<String>) {
         }
     }
 
-    var exitCode = 0
     var lastChromeTickNs = 0L
     var lastUiReportNs = System.nanoTime()
     val timings = FrameTimings()
@@ -837,10 +656,6 @@ fun main(args: Array<String>) {
             cadenceReportNs = now
         }
     }
-    // The demo path is self-terminating so it can be run unattended; long
-    // enough to produce several per-second timing reports.
-    val demoFrames = System.getProperty("nuvio.wayland.demoFrames")?.toInt() ?: 120
-
     // Forces a repaint regardless of invalidation state: after a resize the
     // surface is new and holds nothing, so "nothing changed" would leave the
     // window blank.
@@ -856,9 +671,6 @@ fun main(args: Array<String>) {
     var presenterGeneration = 0
     var graphiteComposeCanvas: androidx.compose.ui.graphics.Canvas? = null
     var graphiteCanvasFor: org.jetbrains.skia.Canvas? = null
-    // Bisects the graphite frame: clear, flush and present, drawing nothing.
-    // What is left is the swapchain machinery alone.
-    val graphiteClearOnly = System.getProperty("nuvio.wayland.vkClear")?.toBoolean() == true
     // Why a frame drew no video. "The video is black" has four causes on this
     // path and they look identical on screen.
     // Stage timings for the graphite frame, so "it got slow" names a stage.
@@ -871,10 +683,8 @@ fun main(args: Array<String>) {
     var gReportNs = 0L
     var lastUiDrawNs = 0L
     var gUiNull = 0L
-    val uiFrameIntervalNs =
-        1_000_000_000L / (System.getProperty("nuvio.wayland.uiFps")?.toIntOrNull() ?: 60)
+    val uiFrameIntervalNs = 1_000_000_000L / uiFps
     var gFrames = 0L
-    var gVideoNoPipeline = 0L
     var gVideoNoFile = 0L
     var gVideoNoRect = 0L
     var gVideoNoFrame = 0L
@@ -885,19 +695,13 @@ fun main(args: Array<String>) {
      */
     fun updateChromeSession(): Boolean {
         var chromeChanged = false
-        wpeChrome?.let { chrome ->
+        wpeChrome.let { chrome ->
             // Activity gate (linux-branch parity): while video plays with the
             // chrome hidden, the page is starved down to a trickle and this
             // loop does no chrome work at all. Paused/loading playback is
             // free for mpv, so the chrome runs whenever video is not rolling.
-            val playing = videoHost?.hasFile == true && !(videoHost?.isPausedOrLoading() ?: true)
-            // chromeAlwaysOn is a measurement lever, not a behaviour change:
-            // the gate normally hides the chrome seconds into playback, which
-            // is correct but leaves nothing to measure. Holding it visible
-            // over rolling video is the case the user actually complains
-            // about, so it is the case the numbers have to come from.
-            val active = chromeAlwaysOn ||
-                !playing || System.nanoTime() < chromeActiveUntilNs.get()
+            val playing = videoHost.hasFile && !videoHost.isPausedOrLoading()
+            val active = !playing || System.nanoTime() < chromeActiveUntilNs.get()
             // A reload resets the page to bootstrap: hide it again until it
             // reports ready and has drawn the state we push.
             if (chrome.sessionEpoch != chromeEpochSeen) {
@@ -905,25 +709,24 @@ fun main(args: Array<String>) {
                 chrome.closeReveal()
             }
             val chromeDrawn = chrome.revealReady
-            val wantChrome = (!runRealApp || videoHost?.hasFile == true) &&
-                active && chromeDrawn
+            val wantChrome = videoHost.hasFile && active && chromeDrawn
             if (videoLog && wantChrome != chromeShown) {
                 println(
                     "[session] chrome ${if (wantChrome) "SHOW" else "hide"} " +
-                        "(hasFile=${videoHost?.hasFile} active=$active " +
-                        "playing=$playing ${videoHost?.pauseReason()} " +
+                        "(hasFile=${videoHost.hasFile} active=$active " +
+                        "playing=$playing ${videoHost.pauseReason()} " +
                         "windowMs=${(chromeActiveUntilNs.get() - System.nanoTime()) / 1_000_000} " +
                         "drawn=$chromeDrawn taken=${chrome.framesTaken})",
                 )
                 StartupTrace.mark(
                     "chrome ${if (wantChrome) "SHOW" else "hide"} " +
-                        "(layerHasContent=${chromeLayer?.hasContent})",
+                        "(layerHasContent=${chromeLayer.hasContent})",
                 )
             }
             if (wantChrome != chromeShown) {
                 chromeShown = wantChrome
                 chrome.visible = wantChrome
-                cursorIdleHidden.set(!wantChrome && videoHost?.hasFile == true)
+                cursorIdleHidden.set(!wantChrome && videoHost.hasFile)
                 chrome.cursorHidden = cursorIdleHidden.get()
                 cursorDirty.set(true)
                 // The session-start window is over either way: shown means the
@@ -944,15 +747,15 @@ fun main(args: Array<String>) {
                     // This thread owns the layer now, so the teardown is a
                     // plain call: no posting, and none of the racing that
                     // came with it.
-                    val sessionOver = videoHost?.hasFile != true
-                    chromeLayer?.let { if (sessionOver) it.clear() else it.setComposited(false) }
+                    val sessionOver = !videoHost.hasFile
+                    chromeLayer.let { if (sessionOver) it.clear() else it.setComposited(false) }
                     chromeChanged = true
                 } else {
                     // Nothing to wait for: priming already put this session's
                     // opening overlay in the texture, so the reveal is just
                     // permission to draw it. The ack keeps the page running
                     // now that its frames are worth having again.
-                    chromeLayer?.setComposited(true)
+                    chromeLayer.setComposited(true)
                     chromeChanged = true
                     chrome.ackFrame()
                 }
@@ -1019,15 +822,6 @@ fun main(args: Array<String>) {
                     // the scene size, one of them calling GLFW off the main
                     // thread.
                     canvas.clear(0x00000000)
-                    if (graphiteClearOnly) {
-                        // A known colour, so the pixel probe can tell "the
-                        // compositing works and the layer is empty" from
-                        // "nothing reaches the target at all".
-                        canvas.clear(0xFFFF00FF.toInt())
-                        presenter.flushGraphite()
-                        drew = true
-                        return@run
-                    }
                     val tVideo = System.nanoTime()
                     val vp = pipeline
                     val host = videoHost
@@ -1041,8 +835,7 @@ fun main(args: Array<String>) {
                     var pendingVideo: VideoPipelineVk.DisplayFrame? = null
                     var pendingRect: org.jetbrains.skia.Rect? = null
                     when {
-                        vp == null -> gVideoNoPipeline++
-                        host == null || !host.hasFile -> gVideoNoFile++
+                        !host.hasFile -> gVideoNoFile++
                         else -> {
                             // Through the host, not straight to the pipeline:
                             // it owns the first-frame and stream-change gating
@@ -1088,20 +881,9 @@ fun main(args: Array<String>) {
                     presenter.drawUiLayerLatest(canvas)
                     val pv = pendingVideo
                     val pr = pendingRect
-                    if (videoSurface == null && pv != null && pr != null) {
-                        presenter.drawVideoFrame(
-                            canvas = canvas,
-                            image = pv.buffer.image,
-                            srcWidth = pv.buffer.width,
-                            srcHeight = pv.buffer.height,
-                            generation = pv.buffer.generation,
-                            format = pv.buffer.format,
-                            dst = pr,
-                        )
-                    }
                     // The hole stays transparent so the video surface below
                     // shows through it; everywhere else gets the black.
-                    val hole = if (videoSurface != null && host?.hasFile == true) host.videoRect else null
+                    val hole = if (videoSurface != null && host.hasFile) host.videoRect else null
                     if (hole != null && hole[2] > 0f && hole[3] > 0f) {
                         canvas.save()
                         canvas.clipRect(
@@ -1113,7 +895,7 @@ fun main(args: Array<String>) {
                     } else {
                         presenter.fillBackground(canvas)
                     }
-                    chromeLayer?.let { l ->
+                    chromeLayer.let { l ->
                         l.update()
                         l.drawInto(canvas, presenter.width, presenter.height)
                     }
@@ -1137,6 +919,7 @@ fun main(args: Array<String>) {
                             presenter.presentVideo(0L, 0, 0, waitSem, signalSem)
                         }
                     } else {
+                        // Nowhere to show it, but mpv is still owed the handoff.
                         presenter.flushGraphite(waitSemaphore = waitSem, signalSemaphore = signalSem)
                     }
                     // Only now is the signal on the queue, so only now may the
@@ -1144,7 +927,7 @@ fun main(args: Array<String>) {
                     // render thread waits this semaphore on the strength of the
                     // flag, and a wait whose signal never reached a queue hangs
                     // the device.
-                    retired?.let { vp?.notifyGlDone(it) }
+                    retired?.let { vp.notifyGlDone(it) }
                     gFlushNs += System.nanoTime() - tFlush
                     drew = true
                 }
@@ -1208,18 +991,18 @@ fun main(args: Array<String>) {
                 // set_size -> view.setSize verbatim), so it must be LOGICAL;
                 // the scale factor makes WebKit raster it at logical*scale =
                 // physical, which this scene then draws 1:1.
-                wpeChrome?.dispatchScale(scale * chromeScaleMul)
-                wpeChrome?.dispatchSize(logicalW, logicalH)
+                wpeChrome.dispatchScale(scale)
+                wpeChrome.dispatchSize(logicalW, logicalH)
             }
         }
 
         if (videoLog) {
-            wpeChrome?.let { chrome ->
-                if (frames % 120 == 0) {
+            wpeChrome.let { chrome ->
+                if (frames % 120 == 0L) {
                     println("[wpe] exported=${chrome.framesExported} err=${chrome.lastError}")
                 }
             }
-            videoHost?.report(System.nanoTime())?.let {
+            videoHost.report(System.nanoTime())?.let {
                 println("[wayland-video] $it rss=${rssMb()}MB heap=${Runtime.getRuntime().let { r -> (r.totalMemory() - r.freeMemory()) / 1_048_576 }}MB")
             }
             // Scene cost is reported from the thread that pays it; it no
@@ -1230,7 +1013,7 @@ fun main(args: Array<String>) {
                 println("[wayland-video] ${uiPipeline.report(elapsed)}")
                 // perMpx is the number that matters: it is what used to grow
                 // with the window and made fullscreen chrome lag.
-                chromeLayer?.let { l -> println("[wayland-video] ${l.report(elapsed)}") }
+                chromeLayer.let { l -> println("[wayland-video] ${l.report(elapsed)}") }
             }
             input.report(System.nanoTime())?.let { println("[wayland-video] $it") }
             timings.report(System.nanoTime())?.let { println("[wayland-video] $it") }
@@ -1243,11 +1026,12 @@ fun main(args: Array<String>) {
         val videoChanged = videoFrameReady.getAndSet(false)
 
         // Follow the source's colour space, per file.
-        pipeline?.let { vp ->
+        if (videoSurface != null) {
+            val vp = pipeline
             val m = mpv
             // Not before the surface's offered list is known.
-            val offered = if (videoSurface != null) presenter.videoOfferedColorSpaces else presenter.offeredColorSpaces
-            if (m != null && offered.isNotEmpty()) {
+            val offered = presenter.videoOfferedColorSpaces
+            if (offered.isNotEmpty()) {
                 val prim = m.cachedString("video-params/primaries")
                 val trc = m.cachedString("video-params/gamma")
                 // Keyed on the source, and recomputed only when the source
@@ -1262,7 +1046,7 @@ fun main(args: Array<String>) {
                 // an incomplete reading, not a new one -- they arrive
                 // separately, and "bt.2020/null" used to flip it out of HDR.
                 val key = when {
-                    videoHost?.hasFile != true -> "none"
+                    !videoHost.hasFile -> "none"
                     prim == null || trc == null -> lastColorSourceKey
                     else -> "$prim/$trc"
                 }
@@ -1279,10 +1063,9 @@ fun main(args: Array<String>) {
                                 "prim=${want.primaries} trc=${want.transfer} vk=${want.vk}",
                         )
                         vp.targetColorSpace = want
-                        // With its own surface, only the video changes; the
-                        // window (the UI) never leaves sRGB.
-                        if (videoSurface != null) presenter.videoColorSpace = want.vk
-                        else presenter.targetColorSpace = want.vk
+                        // Only the video's surface changes; the window (the
+                        // UI) never leaves sRGB.
+                        presenter.videoColorSpace = want.vk
                     }
                 }
             }
@@ -1302,14 +1085,14 @@ fun main(args: Array<String>) {
         // swaps to mpv: the old continuous-present experiment spiralled only
         // because paced mode fed those noisy timestamps back as vsync hints.
         // Idle (no file, or paused beyond a grace) stays demand-driven.
-        val videoRolling = videoHost?.hasFile == true &&
-            !(videoHost?.isPausedOrLoading() ?: true) && !Mpv.pacedMode
+        val videoRolling = videoHost.hasFile &&
+            !videoHost.isPausedOrLoading() && !Mpv.pacedMode
         if (!videoChanged && !sceneDirty && !chromeChanged && !videoRolling) return false
 
         // The stock bridge's periodic playback push, off the property cache.
-        if (wpeChrome != null && System.nanoTime() - lastChromeTickNs > 300_000_000L) {
+        if (System.nanoTime() - lastChromeTickNs > 300_000_000L) {
             lastChromeTickNs = System.nanoTime()
-            videoHost?.pushPlaybackUpdate()
+            videoHost.pushPlaybackUpdate()
         }
 
         var t = System.nanoTime()
@@ -1320,31 +1103,29 @@ fun main(args: Array<String>) {
         // video and no chrome is the flash.
         if (StartupTrace.active) {
             StartupTrace.present(
-                "video=${if (videoHost?.drewVideo == true) "yes" else "no "} " +
-                    "chrome=${if (chromeLayer?.isComposited == true) "on " else "off"}",
+                "video=${if (videoHost.drewVideo) "yes" else "no "} " +
+                    "chrome=${if (chromeLayer.isComposited == true) "on " else "off"}",
             )
         }
 
         // Hold the commit to the refresh grid before swapping, not after: the
         // deadline is when the buffer must be on the compositor's queue, so
         // waiting here lands every commit on the grid whatever the frame cost.
-        if (vsyncMode == 2) {
-            val now = System.nanoTime()
-            // A stall longer than a frame means the grid is stale; re-anchor
-            // rather than burning a burst of catch-up commits.
-            if (nextSwapDueNs == 0L || now > nextSwapDueNs + vblankNs) {
-                nextSwapDueNs = now
-            } else {
-                val remain = nextSwapDueNs - now
-                // parkNanos overshoots by about a millisecond, which is a sixth
-                // of the interval here, so it only covers the bulk of the wait.
-                if (remain > 300_000L) {
-                    java.util.concurrent.locks.LockSupport.parkNanos(remain - 300_000L)
-                }
-                while (System.nanoTime() < nextSwapDueNs) Thread.onSpinWait()
+        val now = System.nanoTime()
+        // A stall longer than a frame means the grid is stale; re-anchor
+        // rather than burning a burst of catch-up commits.
+        if (nextSwapDueNs == 0L || now > nextSwapDueNs + vblankNs) {
+            nextSwapDueNs = now
+        } else {
+            val remain = nextSwapDueNs - now
+            // parkNanos overshoots by about a millisecond, which is a sixth
+            // of the interval here, so it only covers the bulk of the wait.
+            if (remain > 300_000L) {
+                java.util.concurrent.locks.LockSupport.parkNanos(remain - 300_000L)
             }
-            nextSwapDueNs += vblankNs
+            while (System.nanoTime() < nextSwapDueNs) Thread.onSpinWait()
         }
+        nextSwapDueNs += vblankNs
         t = System.nanoTime()
         presenter.presentGraphite()
         gPresentNs += System.nanoTime() - t
@@ -1358,20 +1139,12 @@ fun main(args: Array<String>) {
         // the estimate circular: mpv counted our reports as vsyncs, so it
         // measured the display at the rate it was feeding us. It settled on
         // 81Hz against a real 165 and mistimed every frame it scheduled.
-        mpv?.reportSwap()
+        mpv.reportSwap()
         if (videoChanged) noteVideoPresent(System.nanoTime())
 
         timings.endFrame()
 
         frames++
-        if (!runRealApp && frames == demoFrames) {
-        println("RESULT: rendered $demoFrames frames on $platformName")
-        if (platformName != "Wayland") {
-            System.err.println("FAIL: not running on Wayland")
-            exitCode = 1
-        }
-        glfwSetWindowShouldClose(window, true)
-        }
         return true
     }
 
@@ -1386,8 +1159,8 @@ fun main(args: Array<String>) {
         glfwGetFramebufferSize(window, fw, fh)
         if (ww[0] > 0) {
             // Logical size + scale factor: see the resize handler.
-            wpeChrome?.dispatchScale(currentScale() * chromeScaleMul)
-            wpeChrome?.dispatchSize(ww[0], wh[0])
+            wpeChrome.dispatchScale(currentScale())
+            wpeChrome.dispatchSize(ww[0], wh[0])
         }
     }
 
@@ -1403,9 +1176,6 @@ fun main(args: Array<String>) {
         // clean exit. glfwPostEmptyEvent is the only GLFW call documented
         // thread-safe, so the flag does the talking and it just wakes the loop.
         // Test lever: quit as if the close button were pressed, after a delay.
-        // The demo path exercises teardown but with a fraction of the real
-        // app's Skia objects alive, so it cannot answer "does closing the real
-        // app crash" -- and that is the only close the user actually performs.
         System.getProperty("nuvio.wayland.exitAfterMs")?.toLongOrNull()?.let { ms ->
             Thread({
                 Thread.sleep(ms)
@@ -1476,13 +1246,13 @@ fun main(args: Array<String>) {
                 uiPipeline.stop()
                 if (videoLog) println("[teardown] scene/ui stopped")
                 if (videoLog) println("[teardown] mpv quit")
-                mpv?.quitAndAwaitShutdown()
+                mpv.quitAndAwaitShutdown()
                 if (videoLog) println("[teardown] mpv quit done")
-                pipeline?.stop()
-                mpv?.close()
+                pipeline.stop()
+                mpv.close()
                 if (videoLog) println("[teardown] mpv closed")
                 // exitNow skips shutdown hooks, and P2P's is what closes the engine.
-                if (runRealApp) runCatching { com.nuvio.app.stopDesktopRuntime() }
+                runCatching { com.nuvio.app.stopDesktopRuntime() }
                 if (videoLog) println("[teardown] runtime stopped")
                 // Vulkan is deliberately NOT unwound here. Closing the
                 // Graphite context, its recorders and the device at exit
@@ -1516,5 +1286,5 @@ fun main(args: Array<String>) {
         VideoPipelineVk.Posix.exitNow(0)
     }
     println("OK: clean shutdown")
-    exitProcess(exitCode)
+    exitProcess(0)
 }

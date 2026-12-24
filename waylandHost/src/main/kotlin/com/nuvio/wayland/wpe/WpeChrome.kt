@@ -27,11 +27,10 @@ import java.lang.invoke.MethodType
  *
  * WebKit renders on [drmDevice] and each frame is a dmabuf. Nothing is copied;
  * the consumer imports it and composites it, so per-frame cost is independent
- * of the window's pixel area. Should WebKit fall back to shared-memory buffers
- * anyway, those are copied out on the GLib thread and handed over as
- * [ShmFrame]s.
+ * of the window's pixel area. Shared-memory buffers cannot be shown and are
+ * dropped.
  *
- * Either way, `wpe_view_buffer_rendered` -- WebKit's frame-done -- is sent when
+ * `wpe_view_buffer_rendered` -- WebKit's frame-done -- is sent when
  * the consumer takes a frame, so the page paces itself to the host's rate.
  *
  * Threading: all WebKit calls happen on the GLib thread ([Glib.post]);
@@ -69,12 +68,6 @@ class WpeChrome(
     @Volatile var lastError: String? = null
         private set
 
-    /**
-     * True when frames are expected as dmabufs. Read by the consumer to pick
-     * its import path; it drops to false if WebKit hands over SHM instead.
-     */
-    @Volatile var gpuActive = false
-        private set
 
     /** Woken on every export so the consumer's thread can pick the frame up. */
     @Volatile var onFrame: (() -> Unit)? = null
@@ -187,11 +180,6 @@ class WpeChrome(
         // compositor, which waits on an image only the main thread can fulfil.
         // The page then froze for good soon after the chrome hid.
         setEnv("WEBKIT_DISABLE_MEMORY_PRESSURE_MONITOR", "1")
-        if (System.getProperty("nuvio.wayland.chromeSoftware")?.toBoolean() == true) {
-            setEnv("LIBGL_ALWAYS_SOFTWARE", "1")
-            setEnv("GALLIUM_DRIVER", "llvmpipe")
-            setEnv("__EGL_VENDOR_LIBRARY_FILENAMES", "/usr/share/glvnd/egl_vendor.d/50_mesa.json")
-        }
 
         webkit = SymbolLookup.libraryLookup("libWPEWebKit-2.0.so.1", arena)
         overrideRenderBuffer()
@@ -218,7 +206,6 @@ class WpeChrome(
             check(connected != 0) { "wpe_display_connect: ${errorMessage(error)}" }
             display
         }
-        gpuActive = true
         println("[wpe] headless display on ${drmDevice ?: "default device"}")
 
         val webViewType = fn(webkit, "webkit_web_view_get_type", FunctionDescriptor.of(JAVA_LONG))
@@ -272,10 +259,6 @@ class WpeChrome(
         // WebKitColor = 4 gdoubles.
         Arena.ofConfined().use { a ->
             val color = a.allocate(JAVA_DOUBLE, 4)
-            if (System.getProperty("nuvio.wayland.chromeBgRed")?.toBoolean() == true) {
-                color.setAtIndex(JAVA_DOUBLE, 0, 1.0)
-                color.setAtIndex(JAVA_DOUBLE, 3, 1.0)
-            }
             // Statement position on purpose: a void invokeExact in a lambda's
             // tail is compiled expecting Object and throws
             // WrongMethodTypeException at runtime.
@@ -394,11 +377,6 @@ class WpeChrome(
 
     // ---- GLib-thread callbacks ----
 
-    /** A copied chrome frame: tightly packed BGRA (ARGB8888) pixels. */
-    class ShmFrame(val width: Int, val height: Int, val pixels: java.nio.ByteBuffer)
-
-    private val pendingShm = java.util.concurrent.atomic.AtomicReference<ShmFrame?>(null)
-
     /** Newest dmabuf WPEBuffer awaiting import, holding a reference. */
     private val pendingBuffer =
         java.util.concurrent.atomic.AtomicReference<MemorySegment?>(null)
@@ -416,6 +394,7 @@ class WpeChrome(
     private val dmabufType by lazy {
         fn(webkit, "wpe_buffer_dma_buf_get_type", FunctionDescriptor.of(JAVA_LONG)).invokeExact() as Long
     }
+    private var shmReported = false
     private val shmType by lazy {
         fn(webkit, "wpe_buffer_shm_get_type", FunctionDescriptor.of(JAVA_LONG)).invokeExact() as Long
     }
@@ -478,14 +457,12 @@ class WpeChrome(
             return
         }
         if (isA(buffer, shmType)) {
-            if (gpuActive) {
-                gpuActive = false
-                println("[wpe] WebKit is handing over SHM buffers; using the SHM path")
+            if (!shmReported) {
+                shmReported = true
+                System.err.println("[wpe] WebKit fell back to shared-memory buffers; the player controls cannot be shown")
             }
-            val handedOff = (visible || priming) && runCatching { copyShm(buffer) }
-                .onFailure { lastError = it.toString() }.getOrDefault(false)
             released(buffer)
-            if (handedOff) onFrame?.invoke() else Glib.postDelayed(200) { dispatchFrameComplete() }
+            Glib.postDelayed(200) { dispatchFrameComplete() }
             return
         }
         lastError = "unhandled WPEBuffer type"
@@ -493,37 +470,9 @@ class WpeChrome(
         Glib.postDelayed(200) { dispatchFrameComplete() }
     }
 
-    private fun copyShm(buffer: MemorySegment): Boolean {
-        val bytes = fn(webkit, "wpe_buffer_shm_get_data", FunctionDescriptor.of(ADDRESS, ADDRESS))
-            .invokeExact(buffer) as MemorySegment
-        if (bytes.equals(MemorySegment.NULL)) return false
-        val stride = fn(webkit, "wpe_buffer_shm_get_stride", FunctionDescriptor.of(JAVA_INT, ADDRESS))
-            .invokeExact(buffer) as Int
-        val w = hWidth.invokeExact(buffer) as Int
-        val h = hHeight.invokeExact(buffer) as Int
-        if (w <= 0 || h <= 0) return false
-        val data = Arena.ofConfined().use { a ->
-            val size = a.allocate(JAVA_LONG)
-            (fn(glib, "g_bytes_get_data", FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS))
-                .invokeExact(bytes, size) as MemorySegment).reinterpret(size.get(JAVA_LONG, 0))
-        }
-        if (data.byteSize() < stride.toLong() * h) return false
-        val out = java.nio.ByteBuffer.allocateDirect(w * h * 4)
-        val outSeg = MemorySegment.ofBuffer(out)
-        if (stride == w * 4) {
-            MemorySegment.copy(data, 0, outSeg, 0, w.toLong() * h * 4)
-        } else {
-            for (row in 0 until h) {
-                MemorySegment.copy(data, row.toLong() * stride, outSeg, row.toLong() * w * 4, w.toLong() * 4)
-            }
-        }
-        pendingShm.set(ShmFrame(w, h, out))
-        return true
-    }
-
     /** A frame is waiting to be taken, and with it the ack the page renders on. */
     val hasPendingFrame: Boolean
-        get() = pendingBuffer.get() != null || pendingShm.get() != null
+        get() = pendingBuffer.get() != null
 
     /** Newest dmabuf frame for the consumer; caller must [releaseBufferAsync] it. */
     fun takeBuffer(): MemorySegment? =
@@ -601,9 +550,6 @@ class WpeChrome(
     private fun released(buffer: MemorySegment) {
         hReleased.invokeExact(view, buffer)
     }
-
-    /** Newest chrome frame for the EDT; caller must [ackFrame] after use. */
-    fun takeShmFrame(): ShmFrame? = pendingShm.getAndSet(null)?.also { framesTaken++ }
 
     internal fun handleMessage(jscValue: MemorySegment) {
         val json = fn(webkit, "jsc_value_to_json",
