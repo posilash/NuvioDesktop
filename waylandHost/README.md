@@ -14,77 +14,43 @@ with `Can't lock DrawingSurface`, and the app silently runs on XWayland instead.
 IntelliJ runs on Wayland because Swing draws through Java2D, which never calls
 JAWT. That does not carry over to Compose.
 
-Skiko's X11/GLX dependency, however, is in its *AWT windowing layer*, not in
-its Skia binding: `DirectContext.makeGL()` binds to whatever GL context is
-already current. So driving `ComposeScene` ourselves, against a window and
-context we create, avoids AWT entirely. This is the shape of JetBrains' own
-AWT-free sample (`experimental/lwjgl-integration`).
+Skiko's X11 dependency, however, is in its *AWT windowing layer*, not in its
+Skia binding. So driving `ComposeScene` ourselves, against a GLFW window and
+Skia's Vulkan (Graphite) backend on a device we create, avoids AWT entirely.
 
 ## Run
 
-    ./gradlew :waylandHost:run
+    ./gradlew :waylandHost:run -Pnuvio.wayland.realApp=true \
+        -Pnuvio.wayland.libmpv=/path/to/fork/libmpv.so.2
 
-## The one remaining hack
+renders `com.nuvio.app.App()` with no change to composeApp. `-Pnuvio.wayland.media=`
+plays a file under the harness scene instead.
 
-Skia's `GrGLMakeNativeInterface()` on Linux is GLX-based:
+## Layout
 
-    if (nullptr == glXGetCurrentContext()) { return nullptr; }
-    return GrGLMakeAssembledInterface(nullptr, glx_get);
+One VkDevice is shared by everything (`VkPresenter`):
 
-Under Wayland the current context is EGL, so that guard trips and
-`DirectContext.makeGL()` fails with `Can't create OpenGL DirectContext`. The GL
-entry points are fine — with libglvnd, `glXGetProcAddress` returns dispatch
-stubs that route to whichever context is current. Only the guard is wrong.
+  - **Video**: mpv renders through the fork's `vulkan` render API
+    (`VideoPipelineVk`) on its own thread, into images on the shared device,
+    with zero-copy nvdec. The frames go to their own `wl_subsurface` below the
+    window (`VideoSubsurface`), the only surface that ever goes HDR.
+  - **UI**: Compose rasterizes on the `nuvio-ui` thread (`UiPipeline`) into
+    Graphite buffers; the presenting thread draws only the newest one.
+  - **Player controls**: WPE WebKit renders the upstream web overlay on the GPU
+    and its dmabuf is imported as a VkImage (`ChromeLayer`).
 
-`native/glxshim.c` returns a non-NULL sentinel from `glXGetCurrentContext` so
-the interface gets assembled. Build and preload it:
-
-    gcc -shared -fPIC -o /tmp/libglxshim.so native/glxshim.c
-    LD_PRELOAD=/tmp/libglxshim.so ./gradlew :waylandHost:run
-
-This is a proof of concept, not a shipping answer. The real fix is a Skiko/Skia
-build with EGL support, which would make the shim unnecessary.
-
-## Video
-
-Pass a file to render mpv underneath the Compose UI:
-
-    gcc -shared -fPIC -o /tmp/libglxshim.so native/glxshim.c
-    LD_PRELOAD=/tmp/libglxshim.so ./gradlew :waylandHost:run \
-        -Pnuvio.wayland.media=/path/to/file.mkv \
-        -Pnuvio.wayland.libmpv=/path/to/libmpv.so.2 \
-        -Pnuvio.wayland.hwdec=nvdec
-
-mpv renders into the same GL context, beneath Compose, through the libmpv
-render API with `api-type=opengl-next` -- the libplacebo renderer, so this keeps
-vo=gpu-next quality instead of the legacy gl_video one. There is no embedded
-window, no "wid", and no XComposite capture of a control overlay: the UI is just
-Compose drawing on top of the video in one framebuffer.
-
-libmpv is bound with FFM (java.lang.foreign) rather than JNI, so it needs no
-native build. Two things that bite:
-
-  - mpv_create() returns NULL unless LC_NUMERIC is "C"; the JVM sets a locale
-    from the environment, so setlocale() has to be called first.
-  - Skia caches GL state, and mpv issues its own GL calls against the same
-    context, so DirectContext.resetGLAll() is required between the two.
-
-## The real app
-
-    LD_PRELOAD=/tmp/libglxshim.so ./gradlew :waylandHost:run -Pnuvio.wayland.realApp=true
-
-renders `com.nuvio.app.App()` -- the same root composable `Main.kt` shows in its
-AWT window -- with no change to composeApp.
+libmpv is bound with FFM (java.lang.foreign), so it needs no native build.
+mpv_create() returns NULL unless LC_NUMERIC is "C"; the JVM sets a locale from
+the environment, so setlocale() is called first.
 
 ### Threading
 
-Compose's lifecycle enforces that state changes happen on "the main thread",
-which on desktop means the AWT event queue; GLFW requires the real main thread
-for event polling. Both are satisfied by splitting them: the EDT owns the GL
-context and does all rendering and all Compose work, and the main thread only
-polls GLFW and forwards input to the EDT. Everything touching GL -- context
-creation, the Skia surface, mpv's render context -- has to run there too, or
-LWJGL aborts the VM with "No context is current".
+GLFW requires the real main thread for event polling, so the main thread only
+polls and forwards input, and the EDT presents. Compose's lifecycle insists on
+running on `Dispatchers.Main`, so the UI thread is installed as
+`Dispatchers.Main` (`NuvioMainDispatcher`) and as Skiko's `MainUIDispatcher`
+(a hook in the local Skiko build): Compose posts RectList maintenance there,
+and run on the EDT it races the scene.
 
 This is AWT the event loop, not AWT the window system. There is no Canvas and
 no JAWT, so nothing drags the process back onto X11.
@@ -99,21 +65,6 @@ scroll, enter/exit, keys and text. Two wrinkles worth knowing:
     no AWT event is constructed.
   - Pointer positions arrive in window coordinates but the scene works in
     framebuffer pixels, which differ under fractional scaling.
-
-## Verified
-
-    GLFW platform: Wayland
-    GL_RENDERER: NVIDIA GeForce RTX 3070 Laptop GPU/PCIe/SSE2
-    RESULT: rendered 120 frames on Wayland
-    OK: clean shutdown
-
-With video, on Wayland:
-
-    mpv render context: opengl-next
-    Using hardware decoding (nvdec).
-    VO: [libmpv] 1280x720 cuda[nv12]        # zero-copy
-    VO: [libmpv] 1920x1080 yuv420p10        # HDR10 10-bit
-    RESULT: rendered 120 frames on Wayland
 
 GLFW is asked for `GLFW_PLATFORM_WAYLAND` explicitly, so falling back to
 XWayland would be a visible failure rather than a silent one.

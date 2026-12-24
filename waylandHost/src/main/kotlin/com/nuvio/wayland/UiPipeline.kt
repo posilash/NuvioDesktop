@@ -227,6 +227,11 @@ class UiPipeline(private val vk: VkPresenter) {
             // first time the scene renders. See NuvioMainDispatcher.
             NuvioMainDispatcher.uiThread = Thread.currentThread()
             NuvioMainDispatcher.post = { post(it) }
+            // Compose's RectManager compacts its RectList from a debounced
+            // callback posted to Skiko's MainUIDispatcher -- the EDT unless
+            // overridden. Run there, it raced the scene: "LayoutNode N not
+            // found in RectList", then no frame ever rendered again.
+            org.jetbrains.skiko.mainUIDispatcherOverride = NuvioMainDispatcher
 
             frameRecomposer = androidx.compose.ui.platform.FrameRecomposer(dispatcher) { requestFrame() }
             scene = sceneFactory(frameRecomposer)
