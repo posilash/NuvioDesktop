@@ -30,8 +30,17 @@ import java.lang.invoke.MethodType
  *
  * Position and stacking are subsurface state, applied on the parent's next
  * commit -- the window presents continuously, so that is the next frame.
+ *
+ * Its colour is described here (color-management-v1) on a pass-through
+ * swapchain, as standalone mpv describes its own surface.
  */
 class VideoSubsurface(display: Long, parentSurface: Long) : AutoCloseable {
+    private companion object {
+        const val FEATURE_PARAMETRIC = 1
+        const val FEATURE_SET_LUMINANCES = 4
+        const val FEATURE_MASTERING = 5
+    }
+
     private val arena = Arena.ofShared()
     private val linker = Linker.nativeLinker()
     private val lib = SymbolLookup.libraryLookup("libwayland-client.so.0", arena)
@@ -85,17 +94,29 @@ class VideoSubsurface(display: Long, parentSurface: Long) : AutoCloseable {
         return seg
     }
 
-    private fun defineInterface(seg: MemorySegment, name: String, methods: MemorySegment, count: Int) {
+    private fun defineInterface(
+        seg: MemorySegment,
+        name: String,
+        methods: MemorySegment,
+        count: Int,
+        events: MemorySegment = MemorySegment.NULL,
+        eventCount: Int = 0,
+        version: Int = 1,
+    ) {
         seg.set(ADDRESS, 0, arena.allocateFrom(name))
-        seg.set(JAVA_INT, 8, 1)
+        seg.set(JAVA_INT, 8, version)
         seg.set(JAVA_INT, 12, count)
         seg.set(ADDRESS, 16, methods)
-        seg.set(JAVA_INT, 24, 0)
-        seg.set(ADDRESS, 32, MemorySegment.NULL)
+        seg.set(JAVA_INT, 24, eventCount)
+        seg.set(ADDRESS, 32, events)
     }
 
     private val viewportIface = arena.allocate(interfaceLayout)
     private val viewporterIface = arena.allocate(interfaceLayout)
+    private val colorManagerIface = arena.allocate(interfaceLayout)
+    private val colorSurfaceIface = arena.allocate(interfaceLayout)
+    private val creatorIface = arena.allocate(interfaceLayout)
+    private val imageDescriptionIface = arena.allocate(interfaceLayout)
 
     init {
         val nul = MemorySegment.NULL
@@ -116,6 +137,70 @@ class VideoSubsurface(display: Long, parentSurface: Long) : AutoCloseable {
             ),
             2,
         )
+        // color-management-v1, up to version 2. Events must be declared even
+        // unheard: libwayland rejects an opcode the interface does not list.
+        defineInterface(
+            imageDescriptionIface, "wp_image_description_v1",
+            messages(Triple("destroy", "", emptyList()), Triple("get_information", "n", listOf(nul))),
+            2,
+            messages(
+                Triple("failed", "us", listOf(nul, nul)),
+                Triple("ready", "u", listOf(nul)),
+                Triple("ready2", "2uu", listOf(nul, nul)),
+            ),
+            3,
+            version = 2,
+        )
+        defineInterface(
+            creatorIface, "wp_image_description_creator_params_v1",
+            messages(
+                Triple("create", "n", listOf(imageDescriptionIface)),
+                Triple("set_tf_named", "u", listOf(nul)),
+                Triple("set_tf_power", "u", listOf(nul)),
+                Triple("set_primaries_named", "u", listOf(nul)),
+                Triple("set_primaries", "iiiiiiii", List(8) { nul }),
+                Triple("set_luminances", "uuu", listOf(nul, nul, nul)),
+                Triple("set_mastering_display_primaries", "iiiiiiii", List(8) { nul }),
+                Triple("set_mastering_luminance", "uu", listOf(nul, nul)),
+                Triple("set_max_cll", "u", listOf(nul)),
+                Triple("set_max_fall", "u", listOf(nul)),
+            ),
+            10,
+            version = 2,
+        )
+        defineInterface(
+            colorSurfaceIface, "wp_color_management_surface_v1",
+            messages(
+                Triple("destroy", "", emptyList()),
+                Triple("set_image_description", "ou", listOf(imageDescriptionIface, nul)),
+                Triple("unset_image_description", "", emptyList()),
+            ),
+            3,
+            version = 2,
+        )
+        defineInterface(
+            colorManagerIface, "wp_color_manager_v1",
+            messages(
+                Triple("destroy", "", emptyList()),
+                Triple("get_output", "no", listOf(nul, nul)),
+                Triple("get_surface", "no", listOf(colorSurfaceIface, surfaceIface)),
+                Triple("get_surface_feedback", "no", listOf(nul, surfaceIface)),
+                Triple("create_icc_creator", "n", listOf(nul)),
+                Triple("create_parametric_creator", "n", listOf(creatorIface)),
+                Triple("create_windows_scrgb", "n", listOf(imageDescriptionIface)),
+                Triple("get_image_description", "2no", listOf(imageDescriptionIface, nul)),
+            ),
+            8,
+            messages(
+                Triple("supported_intent", "u", listOf(nul)),
+                Triple("supported_feature", "u", listOf(nul)),
+                Triple("supported_tf_named", "u", listOf(nul)),
+                Triple("supported_primaries_named", "u", listOf(nul)),
+                Triple("done", "", emptyList()),
+            ),
+            5,
+            version = 2,
+        )
     }
 
     private val display = MemorySegment.ofAddress(display)
@@ -125,6 +210,14 @@ class VideoSubsurface(display: Long, parentSurface: Long) : AutoCloseable {
     private var compositor = MemorySegment.NULL
     private var subcompositor = MemorySegment.NULL
     private var viewporter = MemorySegment.NULL
+    private var colorManager = MemorySegment.NULL
+    private var colorSurface = MemorySegment.NULL
+    private val features = HashSet<Int>()
+    private val transfers = HashSet<Int>()
+    private val primaries = HashSet<Int>()
+    /** 0 while the image description is pending, 1 ready, -1 failed. */
+    private var descriptionState = 0
+    private var descriptionError = ""
 
     /** wl_argument is a union of 8 bytes; one per argument, in signature order. */
     private fun args(vararg a: Any?): MemorySegment {
@@ -145,8 +238,14 @@ class VideoSubsurface(display: Long, parentSurface: Long) : AutoCloseable {
             as MemorySegment
     }
 
-    private fun create(proxy: MemorySegment, opcode: Int, iface: MemorySegment, version: Int, vararg a: Any?): MemorySegment =
-        marshal.invokeExact(proxy, opcode, iface, version, 0, args(*a)) as MemorySegment
+    private fun create(
+        proxy: MemorySegment,
+        opcode: Int,
+        iface: MemorySegment,
+        version: Int,
+        vararg a: Any?,
+        flags: Int = 0,
+    ): MemorySegment = marshal.invokeExact(proxy, opcode, iface, version, flags, args(*a)) as MemorySegment
 
     private fun destroyRequest(proxy: MemorySegment, opcode: Int) {
         if (proxy == MemorySegment.NULL) return
@@ -161,7 +260,45 @@ class VideoSubsurface(display: Long, parentSurface: Long) : AutoCloseable {
             "wl_compositor" -> compositor = bind(registry, name, compositorIface, minOf(version, 4))
             "wl_subcompositor" -> subcompositor = bind(registry, name, subcompositorIface, 1)
             "wp_viewporter" -> viewporter = bind(registry, name, viewporterIface, 1)
+            "wp_color_manager_v1" -> colorManager = bind(registry, name, colorManagerIface, minOf(version, 2))
         }
+    }
+
+    @Suppress("unused") private fun onIntent(data: MemorySegment, proxy: MemorySegment, v: Int) {}
+    @Suppress("unused") private fun onFeature(data: MemorySegment, proxy: MemorySegment, v: Int) { features += v }
+    @Suppress("unused") private fun onTransfer(data: MemorySegment, proxy: MemorySegment, v: Int) { transfers += v }
+    @Suppress("unused") private fun onPrimaries(data: MemorySegment, proxy: MemorySegment, v: Int) { primaries += v }
+    @Suppress("unused") private fun onDone(data: MemorySegment, proxy: MemorySegment) {}
+
+    @Suppress("unused")
+    private fun onFailed(data: MemorySegment, proxy: MemorySegment, cause: Int, msg: MemorySegment) {
+        descriptionError = "$cause ${msg.reinterpret(1024).getString(0)}"
+        descriptionState = -1
+    }
+    @Suppress("unused") private fun onReady(data: MemorySegment, proxy: MemorySegment, id: Int) { descriptionState = 1 }
+    @Suppress("unused") private fun onReady2(data: MemorySegment, proxy: MemorySegment, hi: Int, lo: Int) { descriptionState = 1 }
+
+    private val upcalls = MethodHandles.lookup()
+    private fun upcall(name: String, vararg ints: Int): MemorySegment {
+        val params: List<Class<*>> = listOf(MemorySegment::class.java, MemorySegment::class.java) + ints.map {
+            if (it == 0) Int::class.javaPrimitiveType!! else MemorySegment::class.java
+        }
+        val layouts = listOf(ADDRESS, ADDRESS) + ints.map { if (it == 0) JAVA_INT else ADDRESS }
+        return linker.upcallStub(
+            upcalls.bind(this, name, MethodType.methodType(Void.TYPE, params)),
+            FunctionDescriptor.ofVoid(*layouts.toTypedArray()),
+            arena,
+        )
+    }
+    private fun listener(vararg fns: MemorySegment): MemorySegment =
+        arena.allocate(ADDRESS, fns.size.toLong()).also { l -> fns.forEachIndexed { i, f -> l.setAtIndex(ADDRESS, i.toLong(), f) } }
+
+    // 0 marks a uint argument, 1 a pointer.
+    private val colorManagerListener by lazy {
+        listener(upcall("onIntent", 0), upcall("onFeature", 0), upcall("onTransfer", 0), upcall("onPrimaries", 0), upcall("onDone"))
+    }
+    private val descriptionListener by lazy {
+        listener(upcall("onFailed", 0, 1), upcall("onReady", 0), upcall("onReady2", 0, 0))
     }
 
     @Suppress("unused")
@@ -214,6 +351,10 @@ class VideoSubsurface(display: Long, parentSurface: Long) : AutoCloseable {
         check(compositor != MemorySegment.NULL) { "no wl_compositor" }
         check(subcompositor != MemorySegment.NULL) { "no wl_subcompositor" }
         check(viewporter != MemorySegment.NULL) { "no wp_viewporter" }
+        if (colorManager != MemorySegment.NULL) {
+            addListener.invokeExact(colorManager, colorManagerListener, MemorySegment.NULL) as Int
+            roundtripQueue.invokeExact(this.display, queue) as Int
+        }
 
         // wl_compositor.create_surface, opcode 0, "n".
         surface = create(compositor, 0, surfaceIface, getVersion.invokeExact(compositor) as Int, null)
@@ -221,6 +362,12 @@ class VideoSubsurface(display: Long, parentSurface: Long) : AutoCloseable {
         subsurface = create(subcompositor, 1, subsurfaceIface, 1, null, surface, parent)
         // wp_viewporter.get_viewport, opcode 1, "no".
         viewport = create(viewporter, 1, viewportIface, 1, null, surface)
+        // wp_color_manager_v1.get_surface, opcode 2, "no". Created before any
+        // swapchain: a driver that describes its own swapchains takes this
+        // object itself, and a second one is a fatal protocol error.
+        if (colorManager != MemorySegment.NULL && FEATURE_PARAMETRIC in features) {
+            colorSurface = create(colorManager, 2, colorSurfaceIface, getVersion.invokeExact(colorManager) as Int, null, surface)
+        }
 
         // Below the window: the UI draws over the video and leaves it showing
         // through its own transparent hole.
@@ -245,6 +392,81 @@ class VideoSubsurface(display: Long, parentSurface: Long) : AutoCloseable {
         request(viewport, 2, width.coerceAtLeast(1), height.coerceAtLeast(1))
     }
 
+    /** An HDR image description, in color-management-v1's units. */
+    data class Description(
+        val primaries: Int,
+        val transfer: Int,
+        val pq: Boolean,
+        /** cd/m² * 10000. */
+        val minLum: Int,
+        val maxLum: Int,
+        val maxCll: Int,
+        val maxFall: Int,
+        /** Mastering display red, green, blue and white xy, * 1000000. */
+        val mastering: List<Int>?,
+    )
+
+    /** Leave the surface's colour management to the Vulkan driver. */
+    fun releaseColorManagement() {
+        destroyRequest(colorSurface, 0)
+        colorSurface = MemorySegment.NULL
+    }
+
+    /** True when the host describes this surface's content itself. */
+    val colorManaged: Boolean get() = colorSurface != MemorySegment.NULL
+
+    /**
+     * Describe the surface's content, or with null leave the compositor's
+     * default, sRGB. Latched by the next commit. False if the compositor
+     * declined it, which also leaves the default.
+     */
+    fun describe(d: Description?): Boolean {
+        if (colorSurface == MemorySegment.NULL) return false
+        if (d == null || d.primaries !in primaries || d.transfer !in transfers) {
+            request(colorSurface, 2) // unset_image_description
+            return d == null
+        }
+        val version = getVersion.invokeExact(colorManager) as Int
+        // create_parametric_creator, opcode 5.
+        val params = create(colorManager, 5, creatorIface, version, null)
+        request(params, 3, d.primaries)
+        request(params, 1, d.transfer)
+        // As mpv's set_color_management: the PQ range, then the metadata,
+        // dropped when version 1 would reject it.
+        var maxCll = d.maxCll
+        var maxFall = d.maxFall
+        val metadata = d.minLum / 10000.0 < d.maxLum
+        if (version == 1) {
+            if (maxCll * 10000 <= d.minLum || maxCll > d.maxLum) maxCll = 0
+            if (maxFall * 10000 <= d.minLum || maxFall > d.maxLum) maxFall = 0
+        }
+        if (maxCll != 0 && maxFall > maxCll) { maxCll = 0; maxFall = 0 }
+        if (FEATURE_SET_LUMINANCES in features && d.pq) request(params, 5, 0, 10000, 203)
+        if (metadata) {
+            if (FEATURE_MASTERING in features) {
+                d.mastering?.let { m -> request(params, 6, *m.toTypedArray()) }
+                request(params, 7, d.minLum, d.maxLum)
+            }
+            request(params, 8, maxCll)
+            request(params, 9, maxFall)
+        }
+        descriptionState = 0
+        // create, opcode 0: destroys the creator.
+        val description = create(params, 0, imageDescriptionIface, version, null, flags = 1)
+        addListener.invokeExact(description, descriptionListener, MemorySegment.NULL) as Int
+        var rounds = 0
+        while (descriptionState == 0 && rounds++ < 10) roundtripQueue.invokeExact(display, queue) as Int
+        val ready = descriptionState == 1
+        if (ready) {
+            request(colorSurface, 1, description, 0) // set_image_description, perceptual
+        } else {
+            System.err.println("vk-video-surface: image description declined: $descriptionError")
+            request(colorSurface, 2)
+        }
+        destroyRequest(description, 0)
+        return ready
+    }
+
     /** Drop events nobody listens to (enter/leave), so the private queue cannot grow. */
     fun drain() {
         dispatchPending.invokeExact(display, queue) as Int
@@ -255,6 +477,8 @@ class VideoSubsurface(display: Long, parentSurface: Long) : AutoCloseable {
     }
 
     override fun close() {
+        destroyRequest(colorSurface, 0)
+        destroyRequest(colorManager, 0)
         destroyRequest(viewport, 0)
         destroyRequest(subsurface, 0)
         destroyRequest(surface, 0)

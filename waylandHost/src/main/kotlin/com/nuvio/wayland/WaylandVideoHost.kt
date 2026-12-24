@@ -710,7 +710,9 @@ class WaylandVideoHost(
             // "gamma" is mpv's name for the transfer function; there is no
             // video-params/transfer, and asking for one silently yields null.
             "video-params/primaries", "video-params/gamma",
-            "video-params/sig-peak",
+            "video-params/sig-peak", "video-params/max-cll",
+            // What mpv renders for; a profile can change them mid-file.
+            "target-prim", "target-trc", "target-peak",
         )
     }
 }

@@ -3,6 +3,7 @@ package com.nuvio.wayland
 import androidx.compose.ui.unit.Density
 import org.lwjgl.glfw.GLFW.*
 import org.lwjgl.glfw.GLFWErrorCallback
+import org.lwjgl.vulkan.EXTSwapchainColorspace
 import org.lwjgl.system.MemoryUtil.NULL
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.scene.ComposeScene
@@ -110,6 +111,11 @@ fun main(args: Array<String>) {
     var nextSwapDueNs = 0L
     /** The source description the target was last computed from. */
     var lastColorSourceKey = "none"
+    /** target-prim/trc/peak as mpv last reported them. */
+    var lastSeenTarget = ""
+    var colorSource: SourceColor? = null
+    /** What the video is rendered and described as; null is sRGB. */
+    var videoColor: VideoColor? = null
     /** Set by the shutdown hook so a signal leaves through the normal teardown. */
     val quitRequested = java.util.concurrent.atomic.AtomicBoolean(false)
     val shutdownComplete = java.util.concurrent.CountDownLatch(1)
@@ -140,6 +146,17 @@ fun main(args: Array<String>) {
             org.lwjgl.glfw.GLFWNativeWayland.glfwGetWaylandWindow(window),
         ).also { presenter.attachVideoSurface(org.lwjgl.glfw.GLFWNativeWayland.glfwGetWaylandDisplay(), it.surface.address()) }
     }.onFailure { System.err.println("vk-video-surface: unavailable ($it); the video cannot be shown") }.getOrNull()
+    // HDR needs the host to describe the video itself, on a pass-through
+    // swapchain. Otherwise the driver describes an sRGB one, and must find the
+    // surface's colour management free.
+    val passThrough = videoSurface?.colorManaged == true &&
+        EXTSwapchainColorspace.VK_COLOR_SPACE_PASS_THROUGH_EXT in presenter.videoOfferedColorSpaces
+    if (passThrough) {
+        presenter.videoFormat = VkPresenter.VideoFormat(EXTSwapchainColorspace.VK_COLOR_SPACE_PASS_THROUGH_EXT, false)
+    } else if (videoSurface != null) {
+        videoSurface.releaseColorManagement()
+        println("vk-video-surface: no colour management or pass-through; video stays SDR")
+    }
 
     // mpv renders on its own thread, on the presenter's device, via the
     // render API -- no embedded window, no "wid", no XComposite capture of an
@@ -253,6 +270,7 @@ fun main(args: Array<String>) {
         }
         System.getProperty("nuvio.wayland.hwdec")?.let { setOption("hwdec", it) }
         initialize()
+        captureUserTarget()
         // Now the config has been parsed, so video-sync is whatever the
         // user actually set. Nothing has created a render context yet,
         // which is the last moment this can be decided.
@@ -1029,44 +1047,56 @@ fun main(args: Array<String>) {
         if (videoSurface != null) {
             val vp = pipeline
             val m = mpv
-            // Not before the surface's offered list is known.
-            val offered = presenter.videoOfferedColorSpaces
-            if (offered.isNotEmpty()) {
-                val prim = m.cachedString("video-params/primaries")
-                val trc = m.cachedString("video-params/gamma")
-                // Keyed on the source, and recomputed only when the source
-                // changes. Deciding every frame let one momentary read flip the
-                // answer back, and since each flip rebuilds the swapchain the
-                // result was a hard flicker that outlived the stream -- the
-                // target follows the file, so it should only move when the file
-                // does. Unknown is not a change: these go null across a load or
-                // a seek and must not be read as "SDR".
-                // sRGB when there is no file: the UI is sRGB and is
-                // over-saturated in an HDR target. Either property missing is
-                // an incomplete reading, not a new one -- they arrive
-                // separately, and "bt.2020/null" used to flip it out of HDR.
-                val key = when {
-                    !videoHost.hasFile -> "none"
-                    prim == null || trc == null -> lastColorSourceKey
-                    else -> "$prim/$trc"
-                }
-                if (key != lastColorSourceKey) {
-                    lastColorSourceKey = key
-                    val want = if (key == "none") {
-                        TargetColorSpace.SDR
-                    } else {
-                        TargetColorSpace.forSource(prim, trc, offered)
+            val prim = m.cachedString("video-params/primaries")
+            val trc = m.cachedString("video-params/gamma")
+            // Keyed on the source, and recomputed only when the source
+            // changes. Deciding every frame let one momentary read flip the
+            // answer back, and since each flip rebuilds the swapchain the
+            // result was a hard flicker that outlived the stream -- the
+            // target follows the file, so it should only move when the file
+            // does. Unknown is not a change: these go null across a load or
+            // a seek and must not be read as "SDR".
+            // sRGB when there is no file: the UI is sRGB and is
+            // over-saturated in an HDR target. Either property missing is
+            // an incomplete reading, not a new one -- they arrive
+            // separately, and "bt.2020/null" used to flip it out of HDR.
+            val key = when {
+                !videoHost.hasFile -> "none"
+                prim == null || trc == null -> lastColorSourceKey
+                // The metadata too: the next file can share the colour space.
+                else -> "$prim/$trc/${m.cachedString("video-params/sig-peak")}/${m.cachedString("video-params/max-cll")}"
+            }
+            val sourceChanged = key != lastColorSourceKey
+            if (sourceChanged) {
+                lastColorSourceKey = key
+                colorSource = if (key == "none" || !passThrough) null else SourceColor.read(m)
+            }
+            // A profile can set these as the file starts, before or after the
+            // host; a change is the cue to look again.
+            val seen = "${m.cachedString("target-prim")}/${m.cachedString("target-trc")}/${m.cachedString("target-peak")}"
+            val seenChanged = seen != lastSeenTarget
+            if (seenChanged) lastSeenTarget = seen
+            if (sourceChanged || seenChanged) {
+                // Read now: the cache can deliver an older value after a newer one.
+                for (name in Mpv.TARGET_OPTIONS) m.getProperty(name)?.let { m.observeTarget(name, it) }
+                val want = colorSource?.let {
+                    VideoColor.of(it, m.userTarget("target-prim"), m.userTarget("target-trc"), m.getProperty("target-peak"))
+                }?.takeIf { it.isHdr }
+                if (want != videoColor) {
+                    // Only the video's surface changes; the window (the UI)
+                    // never leaves sRGB.
+                    val described = videoSurface.describe(want?.description())
+                    val hdr = want != null && described
+                    println("video: source $key -> ${if (hdr) want else "sRGB"}")
+                    if (hdr) {
+                        m.fillTarget("target-prim", want!!.prim)
+                        m.fillTarget("target-trc", want.trc)
+                    } else if (vp.hdr) {
+                        for (name in Mpv.TARGET_OPTIONS) m.fillTarget(name, null)
                     }
-                    if (want != vp.targetColorSpace) {
-                        println(
-                            "video: source $key -> target " +
-                                "prim=${want.primaries} trc=${want.transfer} vk=${want.vk}",
-                        )
-                        vp.targetColorSpace = want
-                        // Only the video's surface changes; the window (the
-                        // UI) never leaves sRGB.
-                        presenter.videoColorSpace = want.vk
-                    }
+                    videoColor = want
+                    vp.hdr = hdr
+                    presenter.videoFormat = presenter.videoFormat.copy(deep = hdr)
                 }
             }
         }

@@ -26,6 +26,9 @@ import java.lang.invoke.MethodType
 class Mpv private constructor(private val handle: MemorySegment, private val arena: Arena) {
 
     companion object {
+        /** The options the host fills for an HDR source. */
+        val TARGET_OPTIONS = listOf("target-prim", "target-trc")
+
         /**
          * One render context per process, so the lock the upcalls take is a
          * static: an upcall stub carries no receiver.
@@ -129,13 +132,6 @@ class Mpv private constructor(private val handle: MemorySegment, private val are
             JAVA_LONG.withName("signal_value"),     // @40  0 = binary semaphore
             JAVA_LONG.withName("wait_semaphore"),   // @48  optional
             JAVA_LONG.withName("wait_value"),       // @56
-            // What this target actually is, so mpv renders for it rather than
-            // assuming sRGB. Zeroed means "not stated" and mpv keeps its old
-            // behaviour. Same values --target-prim and --target-trc take.
-            JAVA_INT.withName("primaries"),         // @64  pl_color_primaries
-            JAVA_INT.withName("transfer"),          // @68  pl_color_transfer
-            JAVA_FLOAT.withName("min_luma"),        // @72  cd/m^2, 0 = unknown
-            JAVA_FLOAT.withName("max_luma"),        // @76
         )
 
         private val linker: Linker = Linker.nativeLinker()
@@ -446,19 +442,6 @@ class Mpv private constructor(private val handle: MemorySegment, private val are
         /** Optional: mpv waits on this before touching the image. */
         val waitSemaphore: Long = 0,
         val waitValue: Long = 0,
-        /**
-         * What this image's colour space actually is, so mpv renders for it.
-         *
-         * All zero means "not stated", and mpv treats the target as sRGB -- the
-         * behaviour before the fork carried these, and the reason HDR arrived
-         * tone-mapped to SDR whatever the source was. mpv owns no swapchain on
-         * this path, so target-colorspace-hint cannot reach anything; the host
-         * owns it and is the one that knows.
-         */
-        val primaries: Int = 0,
-        val transfer: Int = 0,
-        val minLuma: Float = 0f,
-        val maxLuma: Float = 0f,
     )
 
     /**
@@ -494,10 +477,6 @@ class Mpv private constructor(private val handle: MemorySegment, private val are
             fbo.set(JAVA_LONG, 40, frame.signalValue)
             fbo.set(JAVA_LONG, 48, frame.waitSemaphore)
             fbo.set(JAVA_LONG, 56, frame.waitValue)
-            fbo.set(JAVA_INT, 64, frame.primaries)
-            fbo.set(JAVA_INT, 68, frame.transfer)
-            fbo.set(JAVA_FLOAT, 72, frame.minLuma)
-            fbo.set(JAVA_FLOAT, 76, frame.maxLuma)
 
             val params = a.allocate(RENDER_PARAM, 3)
             params.set(JAVA_INT, 0, MPV_RENDER_PARAM_VULKAN_FBO)
@@ -733,6 +712,40 @@ class Mpv private constructor(private val handle: MemorySegment, private val are
             mpvSetPropertyString.invokeExact(
                 handle, a.allocateFrom(name), a.allocateFrom(value),
             ) as Int
+        }
+    }
+
+    private val confTarget = HashMap<String, String>()
+    private val userTarget = HashMap<String, String>()
+    private val filledTarget = HashMap<String, String>()
+
+    /** Remember the config's target-prim/target-trc; call after [initialize]. */
+    fun captureUserTarget() {
+        for (name in TARGET_OPTIONS) confTarget[name] = getProperty(name) ?: "auto"
+        userTarget.putAll(confTarget)
+    }
+
+    /** The user's own value of [name] (conf or profile), not one the host filled. */
+    fun userTarget(name: String): String = userTarget[name] ?: "auto"
+
+    /** Note [value] as observed; one the host did not set is the user's. */
+    fun observeTarget(name: String, value: String) {
+        if (value != filledTarget[name]) userTarget[name] = value
+    }
+
+    /**
+     * Set [name] to [fill] where the user left it auto; the user's own value
+     * stays. Null puts back the config's own value, as SDR renders for it.
+     */
+    fun fillTarget(name: String, fill: String?) {
+        // Read now, not from the cache: a profile may have just set it.
+        observeTarget(name, getProperty(name) ?: "auto")
+        if (fill == null) userTarget[name] = confTarget[name] ?: "auto"
+        val user = userTarget(name)
+        val want = if (fill == null || user != "auto") user else fill
+        if (getProperty(name) != want) {
+            filledTarget[name] = want
+            setProperty(name, want)
         }
     }
 

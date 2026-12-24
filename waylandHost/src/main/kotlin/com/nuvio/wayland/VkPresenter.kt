@@ -146,7 +146,7 @@ class VkPresenter(private val window: Long) {
     private var presentMode = KHRSurface.VK_PRESENT_MODE_FIFO_KHR
 
     /** The colour space in force. */
-    var swapColorSpace = TargetColorSpace.VK_SRGB_NONLINEAR
+    var swapColorSpace = KHRSurface.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR
         private set
 
 
@@ -470,7 +470,7 @@ class VkPresenter(private val window: Long) {
             if (wanted == null) {
                 for (i in 0 until fc.get(0)) {
                     val f = formats.get(i)
-                    if (f.colorSpace() == TargetColorSpace.VK_SRGB_NONLINEAR &&
+                    if (f.colorSpace() == KHRSurface.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR &&
                         (f.format() == VK_FORMAT_B8G8R8A8_UNORM || f.format() == VK_FORMAT_R8G8B8A8_UNORM)
                     ) {
                         chosen = f
@@ -1418,17 +1418,20 @@ class VkPresenter(private val window: Long) {
     private var vsSubmitted = false
     private var vsWidth = 0
     private var vsHeight = 0
-    private var vsBuiltColorSpace = -1
+    private var vsBuiltFormat: VideoFormat? = null
 
     /** Colour spaces the video surface can be presented in. */
     var videoOfferedColorSpaces: Set<Int> = emptySet()
         private set
 
+    /** The video swapchain's colour space, and whether it needs 10 bits. */
+    data class VideoFormat(val colorSpace: Int, val deep: Boolean)
+
     /**
-     * The video surface's colour space: HDR10 for an HDR file, sRGB otherwise.
+     * Pass-through when the host describes the surface itself, sRGB otherwise.
      * Only this surface ever changes; the window stays sRGB.
      */
-    @Volatile var videoColorSpace: Int = TargetColorSpace.VK_SRGB_NONLINEAR
+    @Volatile var videoFormat = VideoFormat(KHRSurface.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, false)
 
     /** A Vulkan surface on the video's wl_surface, presented from [presentVideo]. */
     fun attachVideoSurface(wlDisplay: Long, wlSurface: Long) {
@@ -1478,17 +1481,21 @@ class VkPresenter(private val window: Long) {
             KHRSurface.vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, vsSurface, fc, null)
             val formats = VkSurfaceFormatKHR.calloc(fc.get(0), s)
             KHRSurface.vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, vsSurface, fc, formats)
-            val want = videoColorSpace
+            val want = videoFormat
             var chosen: VkSurfaceFormatKHR? = null
             for (i in 0 until fc.get(0)) {
                 val f = formats.get(i)
-                if (f.colorSpace() != want) continue
+                if (f.colorSpace() != want.colorSpace) continue
                 // UNORM, never _SRGB: the frame is already encoded, and an
                 // _SRGB format would encode it a second time in the blit.
-                if (want == TargetColorSpace.VK_SRGB_NONLINEAR &&
-                    f.format() != VK_FORMAT_B8G8R8A8_UNORM && f.format() != VK_FORMAT_R8G8B8A8_UNORM
-                ) continue
-                if (chosen == null || formatDepth(f.format()) > formatDepth(chosen!!.format())) chosen = f
+                val depth = formatDepth(f.format())
+                if (want.deep) {
+                    if (depth != 10) continue
+                } else if (f.format() != VK_FORMAT_B8G8R8A8_UNORM && f.format() != VK_FORMAT_R8G8B8A8_UNORM) {
+                    continue
+                }
+                chosen = f
+                break
             }
             val format = chosen ?: formats.get(0)
 
@@ -1536,7 +1543,7 @@ class VkPresenter(private val window: Long) {
             }
             vsWidth = w
             vsHeight = h
-            vsBuiltColorSpace = want
+            vsBuiltFormat = want
             println(
                 "vk-video-surface: swapchain ${w}x$h format=${format.format()} " +
                     "colorSpace=${format.colorSpace()} images=${vsImages.size}",
@@ -1567,7 +1574,7 @@ class VkPresenter(private val window: Long) {
             var haveImage = false
             if (image != VK_NULL_HANDLE && width > 0 && height > 0) {
                 if (vsSwapchain == VK_NULL_HANDLE || width != vsWidth || height != vsHeight ||
-                    videoColorSpace != vsBuiltColorSpace
+                    videoFormat != vsBuiltFormat
                 ) {
                     buildVideoSwapchain(width, height)
                 }

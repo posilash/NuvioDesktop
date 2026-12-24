@@ -86,11 +86,11 @@ class VideoPipelineVk(private val mpv: Mpv, private val shared: SharedDevice) {
     )
 
     /**
-     * The colour space this pipeline renders for, set from the source by the
-     * host. Volatile because the video thread reads it while the host writes.
+     * Whether mpv renders for an HDR target, set by the host. Volatile because
+     * the video thread reads it while the host writes.
      */
     @Volatile
-    var targetColorSpace: TargetColorSpace = TargetColorSpace.SDR
+    var hdr: Boolean = false
         set(value) {
             field = value
             // Buffers reallocate on the next acquire.
@@ -329,14 +329,6 @@ class VideoPipelineVk(private val mpv: Mpv, private val shared: SharedDevice) {
                 starvedSinceNs = 0L
             }
 
-            // Known-noisy: the fork caches exactly one wrapped target
-            // (libmpv_vk_pl.c p->target) and rewraps whenever the VkImage
-            // changes, so alternating buffers logs libplacebo's "Attempting
-            // to release an unheld image?" once per frame -- the release that
-            // hands a *freshly wrapped* image over has no prior hold to pair
-            // with. Harmless here: layout is UNDEFINED and nothing needs
-            // preserving, so the unpaired release changes no behaviour.
-            val target = targetColorSpace
             val t = System.nanoTime()
             val (ret, outLayout) = mpv.renderVulkan(
                 Mpv.VulkanFrame(
@@ -350,14 +342,6 @@ class VideoPipelineVk(private val mpv: Mpv, private val shared: SharedDevice) {
                     layout = VK_IMAGE_LAYOUT_UNDEFINED,
                     outLayout = 0, // mpv picks and reports back
                     signalSemaphore = buf.semaphore,
-                    // What this target is, so mpv renders for it instead of
-                    // assuming sRGB and tone-mapping HDR away. Zero when the
-                    // file is SDR or the surface cannot carry its colour space,
-                    // which is exactly the old behaviour.
-                    primaries = target.primaries,
-                    transfer = target.transfer,
-                    minLuma = target.minLuma,
-                    maxLuma = target.maxLuma,
                 ),
             )
             renders++
@@ -455,8 +439,8 @@ class VideoPipelineVk(private val mpv: Mpv, private val shared: SharedDevice) {
     var renderFormat = FORMAT
         private set
 
-    private fun chooseRenderFormat(target: TargetColorSpace): Int {
-        if (!target.isHdr) return FORMAT
+    private fun chooseRenderFormat(hdr: Boolean): Int {
+        if (!hdr) return FORMAT
         for (f in intArrayOf(VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_R16G16B16A16_SFLOAT)) {
             if (supportsRenderFormat(f)) return f
         }
