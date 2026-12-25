@@ -399,6 +399,7 @@ static void on_load_changed(WebKitWebView *web_view, WebKitLoadEvent event, gpoi
 
 typedef struct {
     const char *url;
+    const char *script;
     NuvioCallbacks callbacks;
     NuvioControls *result;
 } NewArgs;
@@ -412,6 +413,13 @@ static gboolean do_new(gpointer data)
     WebKitUserContentManager *content = webkit_user_content_manager_new();
     webkit_user_content_manager_register_script_message_handler(content, "player", NULL);
     g_signal_connect(content, "script-message-received::player", G_CALLBACK(on_message), controls);
+    /* What the browser around a page would otherwise provide (its tooltips). */
+    if (args->script) {
+        WebKitUserScript *script = webkit_user_script_new(args->script, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+                                                          WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END, NULL, NULL);
+        webkit_user_content_manager_add_script(content, script);
+        webkit_user_script_unref(script);
+    }
 
     WebKitSettings *settings = webkit_settings_new();
     webkit_settings_set_enable_developer_extras(settings, FALSE);
@@ -441,12 +449,13 @@ static gboolean do_new(gpointer data)
     return G_SOURCE_REMOVE;
 }
 
-void *nuvio_controls_new(const char *url, NuvioBufferCallback buffer, NuvioBuffersCallback buffers,
+/* `script` (may be NULL) is run in the page once it has loaded. */
+void *nuvio_controls_new(const char *url, const char *script, NuvioBufferCallback buffer, NuvioBuffersCallback buffers,
                          NuvioMessageCallback message, NuvioCursorCallback cursor, NuvioLoadedCallback loaded, void *ctx)
 {
     if (!wpe_display)
         return NULL;
-    NewArgs args = { url, { buffer, buffers, message, cursor, loaded, ctx }, NULL };
+    NewArgs args = { url, script, { buffer, buffers, message, cursor, loaded, ctx }, NULL };
     run_sync(do_new, &args);
     return args.result;
 }

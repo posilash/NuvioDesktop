@@ -44,7 +44,7 @@ internal object ControlsLibrary {
     internal class Bound(private val lookup: SymbolLookup) {
         fun fn(name: String, d: FunctionDescriptor): MethodHandle = linker.downcallHandle(lookup.find(name).orElseThrow(), d)
         val init = fn("nuvio_wpe_init", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS, ADDRESS, JAVA_INT))
-        val create = fn("nuvio_controls_new", FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS, ADDRESS, ADDRESS, ADDRESS, ADDRESS, ADDRESS))
+        val create = fn("nuvio_controls_new", FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS, ADDRESS, ADDRESS, ADDRESS, ADDRESS, ADDRESS, ADDRESS))
         val resize = fn("nuvio_controls_resize", FunctionDescriptor.ofVoid(ADDRESS, JAVA_INT, JAVA_INT, JAVA_DOUBLE))
         val evaluate = fn("nuvio_controls_evaluate", FunctionDescriptor.ofVoid(ADDRESS, ADDRESS))
         val pointer = fn("nuvio_controls_pointer", FunctionDescriptor.ofVoid(ADDRESS, JAVA_INT, JAVA_DOUBLE, JAVA_DOUBLE, JAVA_DOUBLE, JAVA_DOUBLE, JAVA_INT, JAVA_INT, JAVA_INT))
@@ -154,13 +154,19 @@ internal object ControlsLibrary {
         page(ctx)?.onLoaded(ok != 0)
     }
 
+    // Run in every controls page: the tooltips a browser would draw.
+    private val pageScript: String? by lazy {
+        ControlsLibrary::class.java.getResource("/wayland/controls-tooltips.js")?.readText()
+    }
+
     /** A page handle, or null when the controls are unavailable. */
     fun open(url: String, events: ControlsPageEvents): Page? {
         val library = bound ?: return null
         val id = ids.getAndIncrement()
         pages[id] = events
         val handle = Arena.ofConfined().use { a ->
-            library.create.invokeExact(a.allocateFrom(url), bufferFn, buffersFn, messageFn, cursorFn, loadedFn, MemorySegment.ofAddress(id)) as MemorySegment
+            val script = pageScript?.let(a::allocateFrom) ?: MemorySegment.NULL
+            library.create.invokeExact(a.allocateFrom(url), script, bufferFn, buffersFn, messageFn, cursorFn, loadedFn, MemorySegment.ofAddress(id)) as MemorySegment
         }
         if (handle == MemorySegment.NULL) {
             pages.remove(id)
