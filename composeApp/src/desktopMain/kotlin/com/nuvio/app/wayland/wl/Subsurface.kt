@@ -4,8 +4,8 @@ import java.lang.foreign.MemorySegment
 
 /**
  * A wl_subsurface of the app's window, for content the compositor blends
- * with it instead of the app drawing it: the video below the window (seen
- * through the scene's transparent hole), the player controls above it.
+ * with it instead of the app drawing it: the player's host surface (black,
+ * then the video) and the player controls above that.
  *
  * Desynchronized, so its frames are shown as they come, independently of the
  * window. It takes no input: the region is empty and the window below or

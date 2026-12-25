@@ -45,8 +45,6 @@ internal class TextInputMethod(private val window: Long, private val scale: () -
         }
     }
 
-    val isActive: Boolean get() = request != null
-
     /** A text field's input session, for as long as Compose keeps it. */
     suspend fun session(request: PlatformTextInputMethodRequest): Nothing {
         this.request = request

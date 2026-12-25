@@ -382,10 +382,10 @@ internal fun runWaylandApplication() {
         scene = SceneHost(gpu, presenter.format, sceneWindow, fbWidth, fbHeight, scale, BACKGROUND, presenter::requestPresent)
         scene.textInputMethod = TextInputMethod(window.handle) { WaylandHost.scale }
         registerDesktopAppFullscreenToggle(
+            // Only asks: the state follows the window when the compositor
+            // resizes it (onResized), as upstream's follows its window.
             handler = { _ ->
                 val target = !fullscreen.value
-                fullscreen.value = target
-                DesktopWindowModeStorage.saveWasFullscreen(target)
                 GlfwThread.post { window.setFullscreen(target) }
             },
             isFullscreen = { _ -> fullscreen.value },

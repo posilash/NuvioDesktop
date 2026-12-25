@@ -191,7 +191,7 @@ been checked by eye or by hand yet.
 - [x] Mode switch, build wiring, this document
 - [x] Window, Vulkan device, Compose scene running `App()`: first frame ~2 s
       after launch
-- [x] Player: mpv on the video subsurface. 1080p SDR (nvdec): 0 drops;
+- [x] Player: mpv rendering into the player's host surface. 1080p SDR (nvdec): 0 drops;
       4K HDR10 HEVC (nvdec, p010, zero-copy): 60/60 fps, 0 drops after the
       first second
 - [x] Controls page on its subsurface: loads, frames shown, page protocol and

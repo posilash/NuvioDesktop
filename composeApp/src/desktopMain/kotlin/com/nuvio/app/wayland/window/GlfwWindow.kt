@@ -75,7 +75,6 @@ internal class GlfwWindow(
 
     val isMaximized: Boolean get() = glfwGetWindowAttrib(handle, GLFW_MAXIMIZED) == GLFW_TRUE
     val isFullscreen: Boolean get() = glfwGetWindowMonitor(handle) != NULL
-    val isFocused: Boolean get() = glfwGetWindowAttrib(handle, GLFW_FOCUSED) == GLFW_TRUE
 
     /**
      * Whether the window is fullscreen, as the compositor has it: it fills a
@@ -119,12 +118,6 @@ internal class GlfwWindow(
 
     /** Logical (dp) size while floating, for restoring it. */
     fun windowedSize(): Pair<Int, Int> = restoreWidth to restoreHeight
-
-    fun setTitle(title: String) = glfwSetWindowTitle(handle, title)
-
-    fun requestClose() = glfwSetWindowShouldClose(handle, true)
-
-    val shouldClose: Boolean get() = glfwWindowShouldClose(handle)
 
     private fun installCallbacks() {
         // Pointer positions arrive in surface coordinates; the scene works in

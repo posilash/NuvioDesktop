@@ -118,9 +118,6 @@ internal class WaylandGlobals private constructor(val display: MemorySegment) {
         if (viewporter == MemorySegment.NULL) log.w { "no wp_viewporter: video is scaled by the compositor at fractional scales" }
     }
 
-    /** The interfaces the compositor advertises, by name, with their versions. */
-    fun advertised(name: String): Int? = globals.firstOrNull { it.iface == name }?.version
-
     fun flush() { WaylandClient.flush(display) }
 
     companion object {

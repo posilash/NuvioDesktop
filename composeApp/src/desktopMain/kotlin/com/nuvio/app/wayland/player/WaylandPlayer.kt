@@ -385,26 +385,47 @@ internal class WaylandPlayer private constructor(
 
     // Last, after every property: the thread started here uses them.
     init {
-        configure()
-        mpv.requestLogMessages("info")
-        mpv.initialize()
-        mpv.observe(OBSERVE_SUB_CODEC, "current-tracks/sub/codec", Mpv.FORMAT_STRING)
-        // What the video's colour depends on: the user's target options (profiles change them) and the video.
-        for (name in VideoOutput.COLOR_INPUTS) mpv.observe(OBSERVE_COLOR, name, Mpv.FORMAT_STRING)
-        val host = slot.acquireHost()
-        video = VideoOutput(mpv, host)
-        controls = ControlsPage.open(options.controlsPageUrl, host.surface, ::onPageMessage)
-        if (controls == null) log.w { "no player controls: video only" }
-        slot.listen { bounds ->
-            video.place(bounds)
-            controls?.place(bounds)
+        // A player that fails to come up leaves nothing behind: the bridge
+        // never learns of it, so nothing else would close it.
+        var createdVideo: VideoOutput? = null
+        var createdControls: ControlsPage? = null
+        try {
+            configure()
+            mpv.requestLogMessages("info")
+            mpv.initialize()
+            mpv.observe(OBSERVE_SUB_CODEC, "current-tracks/sub/codec", Mpv.FORMAT_STRING)
+            // What the video's colour depends on: the user's target options (profiles change them) and the video.
+            for (name in VideoOutput.COLOR_INPUTS) mpv.observe(OBSERVE_COLOR, name, Mpv.FORMAT_STRING)
+            val host = slot.acquireHost()
+            createdVideo = try {
+                VideoOutput(mpv, host)
+            } catch (e: Throwable) {
+                host.releaseVideo()
+                throw e
+            }
+            createdControls = ControlsPage.open(options.controlsPageUrl, host.surface, ::onPageMessage)
+            if (createdControls == null) log.w { "no player controls: video only" }
+            video = createdVideo
+            controls = createdControls
+            slot.listen { bounds ->
+                video.place(bounds)
+                controls?.place(bounds)
+            }
+            eventThread = Thread(::drainEvents, "nuvio-wayland-mpv-events").apply {
+                isDaemon = true
+                start()
+            }
+            val result = mpv.command("loadfile", options.sourceUrl)
+            check(result >= 0) { "mpv loadfile failed: $result" }
+        } catch (e: Throwable) {
+            running = false
+            slot.listen(null)
+            createdControls?.close()
+            createdVideo?.close()
+            mpv.wakeup()
+            mpv.close()
+            throw e
         }
-        eventThread = Thread(::drainEvents, "nuvio-wayland-mpv-events").apply {
-            isDaemon = true
-            start()
-        }
-        val result = mpv.command("loadfile", options.sourceUrl)
-        check(result >= 0) { "mpv loadfile failed: $result" }
     }
 
     companion object {

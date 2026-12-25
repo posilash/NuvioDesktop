@@ -68,8 +68,6 @@ internal class WindowPresenter(
     private val presentMode: Int
     private val compositeAlpha: Int
 
-    /** Whether transparent pixels show what is below the window (the video). */
-    val isTranslucent: Boolean get() = compositeAlpha != VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
 
     private var swapchain = VK_NULL_HANDLE
     private var images = LongArray(0)
@@ -109,14 +107,12 @@ internal class WindowPresenter(
 
             val caps = VkSurfaceCapabilitiesKHR.malloc(s)
             vkCheck(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu.physicalDevice, surface, caps), "surface capabilities")
+            // Opaque, as upstream's window is: nothing behind it shows through.
             compositeAlpha = listOf(
-                VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
-                VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
                 VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+                VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+                VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
             ).first { caps.supportedCompositeAlpha() and it != 0 }
-            if (compositeAlpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) {
-                log.w { "the window cannot be translucent; video below it will not show" }
-            }
 
             val pool = s.mallocLong(1)
             vkCheck(

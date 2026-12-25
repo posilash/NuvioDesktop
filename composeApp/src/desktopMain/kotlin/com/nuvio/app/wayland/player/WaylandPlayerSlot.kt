@@ -58,7 +58,10 @@ internal class PlayerSlot(val id: Long) {
     }
 
     /** The same bounds again: they are in pixels, and what they mean changed (the window's scale). */
-    fun redeliver(): Unit = synchronized(this) { listener?.invoke(bounds) }
+    fun redeliver(): Unit = synchronized(this) {
+        host?.place(bounds)
+        listener?.invoke(bounds)
+    }
 
     /** Listens to the bounds, starting with the current ones; null stops. */
     fun listen(listener: ((IntRect?) -> Unit)?): Unit = synchronized(this) {
