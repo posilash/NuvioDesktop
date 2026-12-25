@@ -2,7 +2,7 @@
 
 pkgname=nuvio-desktop
 _pkgname=nuvio
-pkgver=0.1.20_alpha.r2412.g4652268d
+pkgver=0.1.45_beta.r5515.56247.g26fcdb665
 pkgrel=1
 pkgdesc="A modern media hub desktop application (git)"
 arch=('x86_64')
@@ -15,10 +15,8 @@ depends=('mpv' 'wpewebkit>=2.54' 'wayland' 'libglvnd'
 makedepends=('git' 'java-environment>=17' 'gcc' 'meson' 'ninja' 'pkgconf'
              'vulkan-headers' 'luajit' 'mujs' 'wayland-protocols')
 provides=("${pkgname}")
-# The fork carries the render API this host needs: a Vulkan backend, a
-# non-blocking render(), and the target colour space fields. Stock libmpv
-# answers NOT_IMPLEMENTED; an mpv without the colour space fields builds and
-# then silently gives SDR. Installed here so it goes with the package.
+# The fork carries the Vulkan render API this host needs; stock libmpv answers
+# NOT_IMPLEMENTED. Installed here so it goes with the package.
 source=("${pkgname}::git+${url}.git#branch=render-api-vulkan"
         "mpv::git+https://github.com/posilash/mpv.git#branch=master")
 sha256sums=('SKIP'
@@ -55,18 +53,9 @@ EOF
 	if [[ -f "${keys}" ]]; then
 		cat "${keys}" >>local.properties
 	fi
-
-	# Skia's GrGLMakeNativeInterface() checks glXGetCurrentContext(), which is
-	# always null under Wayland, and the host dies at DirectContext.makeGL.
-	# Only the guard is wrong; the entry points resolve fine.
-	cat >"${srcdir}/glxshim.c" <<'EOF'
-void *glXGetCurrentContext(void) { return (void *) 1; }
-EOF
 }
 
 build() {
-	gcc -shared -fPIC -o "${srcdir}/libglxshim.so" "${srcdir}/glxshim.c"
-
 	# libmpv only.
 	cd "${srcdir}/mpv"
 	meson setup build \
@@ -99,15 +88,12 @@ package() {
 	# Beside the runtime: the host finds libmpv relative to its own jar.
 	install -Dm755 "${srcdir}/mpv/build/libmpv.so.2" \
 		"${pkgdir}/opt/${_pkgname}/lib/libmpv.so.2"
-	install -Dm755 "${srcdir}/libglxshim.so" \
-		"${pkgdir}/opt/${_pkgname}/lib/libglxshim.so"
 
 	# Wrapper, not a symlink: the launcher resolves the runtime relative to the
-	# app image, and LD_PRELOAD has to be set before the JVM starts.
+	# app image, and LD_LIBRARY_PATH has to be set before the JVM starts.
 	install -Dm755 /dev/stdin "${pkgdir}/usr/bin/${_pkgname}" <<'EOF'
 #!/bin/sh
 export LD_LIBRARY_PATH="/opt/nuvio/lib:/opt/nuvio/lib/runtime/lib:${LD_LIBRARY_PATH}"
-export LD_PRELOAD="/opt/nuvio/lib/libglxshim.so${LD_PRELOAD:+:${LD_PRELOAD}}"
 exec "/opt/nuvio/bin/Nuvio" "$@"
 EOF
 
