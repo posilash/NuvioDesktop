@@ -45,6 +45,11 @@ class WpeChrome(
      * tiled for the iGPU cannot be imported by the discrete one.
      */
     private val drmDevice: String? = null,
+    /**
+     * DRM fourcc to the modifiers the presenter can import, in preference
+     * order. WebKit allocates only from these; empty leaves it to headless.
+     */
+    private val bufferFormats: Map<Int, List<Long>> = emptyMap(),
     private val onMessage: (String) -> Unit,
 ) {
     private val linker = Linker.nativeLinker()
@@ -56,7 +61,7 @@ class WpeChrome(
     private fun fn(l: SymbolLookup, name: String, desc: FunctionDescriptor) =
         linker.downcallHandle(l.find(name).orElseThrow { UnsatisfiedLinkError(name) }, desc)
 
-    /** Whether the host is compositing the chrome right now (EDT writes). */
+    /** Whether the host is compositing the chrome right now (the presenting thread writes). */
     @Volatile var visible: Boolean = true
 
     private var webView: MemorySegment = MemorySegment.NULL
@@ -183,6 +188,7 @@ class WpeChrome(
 
         webkit = SymbolLookup.libraryLookup("libWPEWebKit-2.0.so.1", arena)
         overrideRenderBuffer()
+        overridePreferredBufferFormats()
 
         val display = Arena.ofConfined().use { a ->
             val error = a.allocate(ADDRESS)
@@ -281,7 +287,9 @@ class WpeChrome(
      * the same contract fdo's exportable had.
      *
      * The class is process-wide, but this process creates no other headless
-     * view.
+     * view. Writing into a final type's class (here, the cursor and the
+     * buffer formats) is a workaround; the intended way is a WPEDisplay and
+     * WPEView subclass of our own.
      */
     private fun overrideRenderBuffer() {
         val type = fn(webkit, "wpe_view_headless_get_type", FunctionDescriptor.of(JAVA_LONG))
@@ -316,6 +324,53 @@ class WpeChrome(
             FunctionDescriptor.ofVoid(ADDRESS, ADDRESS), arena,
         )
         klass.set(ADDRESS, SET_CURSOR_FROM_NAME_OFFSET, cursorStub)
+    }
+
+    /**
+     * Take over WPEDisplayHeadless's get_preferred_buffer_formats, so WebKit
+     * renders into buffers the presenter can import. Without it WebKit chose
+     * NVIDIA's compressed layout, which Vulkan does not list for import.
+     */
+    private fun overridePreferredBufferFormats() {
+        if (bufferFormats.values.all { it.isEmpty() }) return
+        val type = fn(webkit, "wpe_display_headless_get_type", FunctionDescriptor.of(JAVA_LONG))
+            .invokeExact() as Long
+        val klass = (fn(gobject, "g_type_class_ref", FunctionDescriptor.of(ADDRESS, JAVA_LONG))
+            .invokeExact(type) as MemorySegment).reinterpret(PREFERRED_BUFFER_FORMATS_OFFSET + ADDRESS.byteSize())
+        val stub = linker.upcallStub(
+            MethodHandles.lookup().findStatic(
+                WpeCallbacks::class.java, "preferredBufferFormats",
+                MethodType.methodType(MemorySegment::class.java, MemorySegment::class.java),
+            ),
+            FunctionDescriptor.of(ADDRESS, ADDRESS), arena,
+        )
+        WpeCallbacks.owner = this
+        klass.set(ADDRESS, PREFERRED_BUFFER_FORMATS_OFFSET, stub)
+    }
+
+    /** Built once and kept: the vfunc returns it transfer-none. */
+    private var preferredFormats: MemorySegment? = null
+
+    internal fun preferredBufferFormats(display: MemorySegment): MemorySegment {
+        preferredFormats?.let { return it }
+        val device = fn(webkit, "wpe_display_get_drm_device", FunctionDescriptor.of(ADDRESS, ADDRESS))
+            .invokeExact(display) as MemorySegment
+        val builder = fn(webkit, "wpe_buffer_formats_builder_new", FunctionDescriptor.of(ADDRESS, ADDRESS))
+            .invokeExact(device) as MemorySegment
+        fn(webkit, "wpe_buffer_formats_builder_append_group", FunctionDescriptor.ofVoid(ADDRESS, ADDRESS, JAVA_INT))
+            .invokeExact(builder, device, BUFFER_FORMAT_USAGE_RENDERING)
+        val append = fn(webkit, "wpe_buffer_formats_builder_append_format",
+            FunctionDescriptor.ofVoid(ADDRESS, JAVA_INT, JAVA_LONG))
+        for ((fourcc, modifiers) in bufferFormats) for (m in modifiers) append.invokeExact(builder, fourcc, m)
+        val formats = fn(webkit, "wpe_buffer_formats_builder_end", FunctionDescriptor.of(ADDRESS, ADDRESS))
+            .invokeExact(builder) as MemorySegment
+        preferredFormats = formats
+        println(
+            "[wpe] buffer formats offered: " + bufferFormats.entries.joinToString { (f, m) ->
+                "0x%x=[%s]".format(f, m.joinToString { "0x%x".format(it) })
+            },
+        )
+        return formats
     }
 
     /**
@@ -561,8 +616,8 @@ class WpeChrome(
     }
 
     /**
-     * Acknowledge the current frame so WebKit renders the next one. The EDT
-     * calls this after consuming a frame; it is also the kick after
+     * Acknowledge the current frame so WebKit renders the next one. The presenting
+     * thread calls this after consuming a frame; it is also the kick after
      * unhiding, and any other stall recovery.
      */
     fun ackFrame() {
@@ -706,6 +761,11 @@ class WpeChrome(
         /** offsetof(WPEViewClass, set_cursor_from_name): after lock/unlock_pointer. */
         private const val SET_CURSOR_FROM_NAME_OFFSET = 168L
 
+        /** offsetof(WPEDisplayClass, get_preferred_buffer_formats), measured against 2.54's header. */
+        private const val PREFERRED_BUFFER_FORMATS_OFFSET = 176L
+
+        private const val BUFFER_FORMAT_USAGE_RENDERING = 0
+
         /** Logical px a hidden cursor has to travel before the page hears of it. */
         private const val HIDDEN_CURSOR_SLOP = 8
 
@@ -744,6 +804,11 @@ internal object WpeCallbacks {
     fun playerMessage(ucm: MemorySegment, jscValue: MemorySegment, data: MemorySegment) {
         owner?.handleMessage(jscValue)
     }
+
+    @JvmStatic
+    fun preferredBufferFormats(display: MemorySegment): MemorySegment =
+        runCatching { owner?.preferredBufferFormats(display) }
+            .onFailure { it.printStackTrace() }.getOrNull() ?: MemorySegment.NULL
 
     @JvmStatic
     fun setCursorFromName(view: MemorySegment, name: MemorySegment) {

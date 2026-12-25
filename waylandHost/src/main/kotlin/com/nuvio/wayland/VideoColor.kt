@@ -47,10 +47,10 @@ data class VideoColor(
     val isHdr: Boolean get() = trc == "pq" || trc == "hlg"
 
     /** The Wayland description, or null when the compositor has no name for these. */
-    fun description(): VideoSubsurface.Description? {
+    fun description(): Subsurface.Description? {
         val p = PRIMARIES[prim] ?: return null
         val t = TRANSFERS[trc] ?: return null
-        return VideoSubsurface.Description(
+        return Subsurface.Description(
             primaries = p,
             transfer = t,
             pq = trc == "pq",

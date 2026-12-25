@@ -33,6 +33,7 @@ kotlin {
         optIn.addAll(
             "androidx.compose.ui.ExperimentalComposeUiApi",
             "androidx.compose.ui.InternalComposeUiApi",
+            "org.jetbrains.skiko.ExperimentalSkikoApi",
         )
         freeCompilerArgs.addAll(
             "-Xexpect-actual-classes",
@@ -69,12 +70,6 @@ dependencies {
     // system libvulkan.so.1 at runtime (the natives jar is macOS-only, for
     // MoltenVK).
     implementation("org.lwjgl:lwjgl-vulkan:$lwjglVersion")
-
-    // Skia's Vulkan backend. Only the graphite variant's Linux binary is built
-    // with Vulkan; the base skiko one is not, which is why this is separate.
-    implementation("org.jetbrains.skiko:skiko-graphite-awt:0.156.1-nuvio1-SNAPSHOT")
-    runtimeOnly("org.jetbrains.skiko:skiko-graphite-awt-runtime-linux-x64:0.156.1-nuvio1-SNAPSHOT")
-    runtimeOnly("org.jetbrains.skiko:skiko-awt-runtime-linux-x64:0.156.1-nuvio1-SNAPSHOT")
     runtimeOnly("org.lwjgl:lwjgl:$lwjglVersion:natives-linux")
     runtimeOnly("org.lwjgl:lwjgl-glfw:$lwjglVersion:natives-linux")
     // LWJGL's bundled GLFW is a dual X11/Wayland build (glfwGetWaylandDisplay

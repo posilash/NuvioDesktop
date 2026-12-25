@@ -4,11 +4,12 @@ import com.nuvio.wayland.wpe.WpeChrome
 import java.lang.foreign.MemorySegment
 
 /**
- * The web chrome as a GPU layer, drawn by the presenting thread.
+ * The web chrome on its own surface above the window, presented by the
+ * presenting thread.
  *
- * WebKit's dmabuf is imported as a VkImage on the presenter's device and drawn
- * as one quad over everything else, so nothing per-frame is O(pixels) on the
- * CPU: no copy at any size.
+ * WebKit's dmabuf is imported as a VkImage on the presenter's device and
+ * blitted onto the chrome's swapchain, so nothing per-frame is O(pixels) on
+ * the CPU.
  *
  * If WebKit falls back to shared-memory buffers there is nothing to import, so
  * those frames are drained and acked (the page must keep rendering) and the
@@ -47,8 +48,7 @@ class ChromeLayer(private val chrome: WpeChrome, private val vk: VkPresenter) {
 
     /**
      * Adopt the newest exported chrome frame, if there is one. Returns true
-     * when the composite changed, which is what tells the presenting loop it
-     * has something new to present even though Compose itself is idle.
+     * when what the chrome's surface should show changed; [present] shows it.
      */
     fun update(): Boolean {
         // A clear IS a change: dropping the chrome has to produce one more
@@ -102,7 +102,7 @@ class ChromeLayer(private val chrome: WpeChrome, private val vk: VkPresenter) {
             )
         }
         // A frame adopted while priming changes the texture but not the
-        // screen, so it is not a reason to publish a UI frame.
+        // screen, so it is not a reason to present.
         return (changed && composited) || dirty
     }
 
@@ -135,11 +135,8 @@ class ChromeLayer(private val chrome: WpeChrome, private val vk: VkPresenter) {
         if (haveContent) dirtySincePublish = true
     }
 
-    /** The imported frame currently on screen, and the image that backs it. */
-    private var vkImage: VkPresenter.ChromeImage? = null
-
-    /** Whether a Vulkan frame is ready to draw. */
-    val hasVkContent: Boolean get() = vkImage != null
+    /** The imported frame currently on screen. */
+    private var current: VkPresenter.ChromeBuffer? = null
 
     /**
      * WebKit's buffers, imported once each, keyed by WPEBuffer address. WebKit
@@ -184,22 +181,12 @@ class ChromeLayer(private val chrome: WpeChrome, private val vk: VkPresenter) {
         importCache.clear()
     }
 
-    /**
-     * WebKit's dmabuf, imported as a VkImage and wrapped for Skia.
-     *
-     * Imported per frame rather than cached. WPE cycles a small pool, so a
-     * cache keyed on the image would be the faster thing -- and would be the
-     * same dangling-handle trap the video wraps just had, since a buffer we
-     * have released may be freed and its handle reused. The page renders only
-     * when it changes and is acked at ~30fps, so the import is not on a hot
-     * path.
-     */
+    /** Adopt WebKit's newest buffer, imported once per buffer (see [importedBuffer]). */
     private fun updateFromDmabuf(): Boolean {
         val presenter = vk
         val image = chrome.takeBuffer() ?: return false
         val buffer = importedBuffer(presenter, image)
-        val imported = buffer?.let { presenter.wrapChromeBuffer(it) }
-        if (imported == null) {
+        if (buffer == null) {
             chrome.releaseBufferAsync(image)
             if (importErrors++ == 0L) {
                 System.err.println("[chrome] dmabuf import failed; the player controls cannot be shown")
@@ -212,10 +199,7 @@ class ChromeLayer(private val chrome: WpeChrome, private val vk: VkPresenter) {
         texW = buffer.width
         texH = buffer.height
 
-        // Successor is bound, so the predecessor is safe to let go -- and its
-        // import dies with it, since the buffer behind it goes back to WPE.
-        vkImage?.let { presenter.retireChromeImage(it) }
-        vkImage = imported
+        current = buffer
         displayedImage?.let { chrome.releaseBufferAsync(it) }
         displayedImage = image
         haveContent = true
@@ -223,23 +207,12 @@ class ChromeLayer(private val chrome: WpeChrome, private val vk: VkPresenter) {
     }
 
     /**
-     * Draw the imported chrome, above everything the scene drew, filling the
-     * target.
-     *
-     * Stretched to the target rather than blitted at its own size: the page is
-     * laid out in logical pixels and the target is physical, so on a
-     * fractionally scaled output they differ (1020x552 against 1272x687 at
-     * 1.25), and drawing 1:1 puts the whole chrome in the top-left corner.
+     * Show the adopted frame, or nothing. The surface's viewport maps the
+     * page's buffer onto the window's logical size.
      */
-    fun drawInto(canvas: org.jetbrains.skia.Canvas, targetWidth: Int, targetHeight: Int) {
-        if (!composited || !haveContent) return
-        val presenter = vk
-        val img = vkImage ?: return
+    fun present() {
         val t = System.nanoTime()
-        presenter.drawChromeImage(
-            canvas, img,
-            org.jetbrains.skia.Rect.makeWH(targetWidth.toFloat(), targetHeight.toFloat()),
-        )
+        vk.presentChrome(current.takeIf { composited && haveContent })
         drawNanos += System.nanoTime() - t
     }
 
@@ -258,15 +231,13 @@ class ChromeLayer(private val chrome: WpeChrome, private val vk: VkPresenter) {
         displayedImage?.let { chrome.releaseBufferAsync(it) }
         displayedImage = null
         // The session is over; its buffers will not be seen again.
-        vkImage?.let { vk.retireChromeImage(it) }
-        vkImage = null
+        current = null
         evictImports(vk)
     }
 
     /**
      * Set when the composite changed without a frame doing it -- revealed,
-     * hidden, cleared. Consumed by [update], which is where [UiPipeline] asks
-     * whether there is anything new to publish.
+     * hidden, cleared. Consumed by [update].
      */
     private var dirtySincePublish = false
 

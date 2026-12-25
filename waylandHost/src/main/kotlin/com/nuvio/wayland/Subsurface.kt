@@ -13,9 +13,11 @@ import java.lang.invoke.MethodHandles
 import java.lang.invoke.MethodType
 
 /**
- * The video's own wl_surface: a subsurface of the window, stacked below it.
+ * A wl_surface of the window's own: the video's, stacked below it, or the web
+ * chrome's, stacked above it. Neither takes input; it falls through to the
+ * window.
  *
- * Only this surface is ever presented in an HDR colour space. The window keeps
+ * Only the video's surface is ever presented in an HDR colour space. The window keeps
  * its sRGB swapchain and leaves a transparent hole where the video is, so the
  * compositor treats the UI like any other SDR window and only the video as
  * HDR. With one surface for both, an HDR file switched the whole window,
@@ -31,10 +33,12 @@ import java.lang.invoke.MethodType
  * Position and stacking are subsurface state, applied on the parent's next
  * commit -- the window presents continuously, so that is the next frame.
  *
- * Its colour is described here (color-management-v1) on a pass-through
- * swapchain, as standalone mpv describes its own surface.
+ * The video's colour is described here (color-management-v1) on a
+ * pass-through swapchain, as standalone mpv describes its own surface. The
+ * chrome's is left to the Vulkan driver, which describes its sRGB swapchains
+ * itself.
  */
-class VideoSubsurface(display: Long, parentSurface: Long) : AutoCloseable {
+class Subsurface(display: Long, parentSurface: Long, above: Boolean = false) : AutoCloseable {
     private companion object {
         const val FEATURE_PARAMETRIC = 1
         const val FEATURE_SET_LUMINANCES = 4
@@ -365,14 +369,14 @@ class VideoSubsurface(display: Long, parentSurface: Long) : AutoCloseable {
         // wp_color_manager_v1.get_surface, opcode 2, "no". Created before any
         // swapchain: a driver that describes its own swapchains takes this
         // object itself, and a second one is a fatal protocol error.
-        if (colorManager != MemorySegment.NULL && FEATURE_PARAMETRIC in features) {
+        if (!above && colorManager != MemorySegment.NULL && FEATURE_PARAMETRIC in features) {
             colorSurface = create(colorManager, 2, colorSurfaceIface, getVersion.invokeExact(colorManager) as Int, null, surface)
         }
 
-        // Below the window: the UI draws over the video and leaves it showing
-        // through its own transparent hole.
-        request(subsurface, 3, parent) // place_below
-        request(subsurface, 5) // set_desync: video frames do not wait for UI commits
+        // The video goes below the window, showing through the UI's transparent
+        // hole; the chrome goes above it.
+        request(subsurface, if (above) 2 else 3, parent) // place_above / place_below
+        request(subsurface, 5) // set_desync: frames here do not wait for the window's commits
 
         // Input belongs to the window; an empty region lets it fall through.
         val region = create(compositor, 1, regionIface, getVersion.invokeExact(compositor) as Int, null)

@@ -94,8 +94,8 @@ fun main(args: Array<String>) {
         error("glfwCreateWindow failed")
     }
 
-    // GLFW insists on owning the real main thread for event polling, so the
-    // EDT presents and the main thread only polls and forwards input.
+    // GLFW insists on owning the real main thread for event polling; it also
+    // presents. Compose runs on the EDT.
     //
     // Note this is AWT the event loop, not AWT the window system: no Canvas, no
     // JAWT, nothing that would drag us back onto X11.
@@ -121,31 +121,26 @@ fun main(args: Array<String>) {
     val shutdownComplete = java.util.concurrent.CountDownLatch(1)
     println("pace: vblank=${"%.2f".format(vblankNs / 1e6)}ms")
 
-    // AWT ends an EDT that sits idle for a second with no window open -- this
-    // host has none -- and the presenter's Graphite recorder belongs to the
-    // thread that made it. The timer keeps the EDT alive.
-    var presentThread: Thread? = null
-    java.awt.EventQueue.invokeAndWait {
-        presentThread = Thread.currentThread()
-        javax.swing.Timer(250) { }.apply { isRepeats = true; start() }
-    }
-
-    // The window's swapchain, and one device shared by mpv, Skia and it.
+    // The window's swapchain, and one device shared by mpv, Skia and it. It
+    // presents from this thread.
     val presenter = VkPresenter(window)
-    java.awt.EventQueue.invokeAndWait {
+    run {
         val fw = IntArray(1); val fh = IntArray(1)
         glfwGetFramebufferSize(window, fw, fh)
         presenter.init(maxOf(fw[0], 1), maxOf(fh[0], 1))
-        presenter.initGraphite()
     }
+    val wlDisplay = org.lwjgl.glfw.GLFWNativeWayland.glfwGetWaylandDisplay()
+    val wlWindow = org.lwjgl.glfw.GLFWNativeWayland.glfwGetWaylandWindow(window)
     // The video's own wl_surface, below the window: the only thing that ever
-    // goes HDR. See VideoSubsurface.
-    val videoSurface: VideoSubsurface? = runCatching {
-        VideoSubsurface(
-            org.lwjgl.glfw.GLFWNativeWayland.glfwGetWaylandDisplay(),
-            org.lwjgl.glfw.GLFWNativeWayland.glfwGetWaylandWindow(window),
-        ).also { presenter.attachVideoSurface(org.lwjgl.glfw.GLFWNativeWayland.glfwGetWaylandDisplay(), it.surface.address()) }
+    // goes HDR. See Subsurface.
+    val videoSurface: Subsurface? = runCatching {
+        Subsurface(wlDisplay, wlWindow).also { presenter.attachVideoSurface(wlDisplay, it.surface.address()) }
     }.onFailure { System.err.println("vk-video-surface: unavailable ($it); the video cannot be shown") }.getOrNull()
+    // The player controls' own wl_surface, above the window. The compositor
+    // blends them, so a controls frame never repaints the window.
+    val chromeSurface: Subsurface? = runCatching {
+        Subsurface(wlDisplay, wlWindow, above = true).also { presenter.attachChromeSurface(wlDisplay, it.surface.address()) }
+    }.onFailure { System.err.println("vk-chrome-surface: unavailable ($it); the player controls cannot be shown") }.getOrNull()
     // HDR needs the host to describe the video itself, on a pass-through
     // swapchain. Otherwise the driver describes an sRGB one, and must find the
     // surface's colour management free.
@@ -371,13 +366,11 @@ fun main(args: Array<String>) {
 
     // 1.12.10 made the graphics backend pluggable and stopped registering it
     // itself: without this the scene fails to build with "Registered
-    // implementation is null". It is also where Graphite would be selected.
+    // implementation is null".
     androidx.compose.ui.platform.registerSkikoComposeImplementation()
 
-    // The scene is CONSTRUCTED on the UI thread, with a dispatcher that posts
-    // back to it: everything Compose launches -- effects, animations,
-    // recomposition -- then runs on the one thread that is allowed to touch the
-    // scene. MainUIDispatcher/the EDT is out of the picture entirely.
+    // The scene lives on the EDT, as in stock Compose Desktop; this thread
+    // only presents what it publishes.
     val uiPipeline = UiPipeline(presenter, uiFps)
     uiPipeline.onFrame = {
         uiFrameReady.set(true)
@@ -392,9 +385,7 @@ fun main(args: Array<String>) {
             platformContext = scenePlatformContext,
         )
     }
-    uiPipeline.awaitReady()
     val scene: ComposeScene = uiPipeline.scene
-    println("ui: threaded rasterization (nuvio-ui thread)")
 
     // Every scene touch goes through these, so the owning thread is decided in
     // exactly one place.
@@ -519,6 +510,8 @@ fun main(args: Array<String>) {
         width = INITIAL_WIDTH,
         height = INITIAL_HEIGHT,
         drmDevice = com.nuvio.wayland.wpe.WpeChrome.renderNodeFor(presenter.pciVendorId, presenter.pciDeviceId),
+        // 'AR24' then 'AB24': the chrome needs alpha, so no X formats.
+        bufferFormats = listOf(0x34325241, 0x34324241).associateWith { presenter.importableModifiers(it) },
         onMessage = { json ->
             // {type,value} in either field order; value optional.
             val type = Regex("\u0022type\u0022[ \t]*:[ \t]*\u0022([^\u0022]*)\u0022")
@@ -600,8 +593,6 @@ fun main(args: Array<String>) {
     }
 
     val input = InputRouter(window, scene)
-    // GLFW callbacks still fire on the main thread; they must hand off to
-    // whichever thread owns the scene, which is no longer necessarily the EDT.
     input.dispatch = { block -> uiPipeline.post(block) }
     input.install()
     // Only while something is playing: off the player these are plain Back and
@@ -687,11 +678,9 @@ fun main(args: Array<String>) {
     glfwSetWindowContentScaleCallback(window) { _, _, _ -> forceRepaint = true }
     // Which swapchain the scene was last laid out for.
     var presenterGeneration = 0
-    var graphiteComposeCanvas: androidx.compose.ui.graphics.Canvas? = null
-    var graphiteCanvasFor: org.jetbrains.skia.Canvas? = null
     // Why a frame drew no video. "The video is black" has four causes on this
     // path and they look identical on screen.
-    // Stage timings for the graphite frame, so "it got slow" names a stage.
+    // Stage timings for the frame, so "it got slow" names a stage.
     var gVideoNs = 0L
     var gSceneNs = 0L
     var gFlushNs = 0L
@@ -787,25 +776,13 @@ fun main(args: Array<String>) {
         return chromeChanged
     }
 
-    /**
-     * Draw and submit one Vulkan frame: the scene on the thread that owns it,
-     * with the video under the hole it punches and the chrome above.
-     *
-     * This is the compositing step, not a render loop. It used to be an early
-     * return at the top of renderOneFrame, which quietly skipped everything
-     * around it -- the dirty gating, the session gating, the swap pacing and
-     * the per-commit report_swap mpv times against. Every behaviour that had
-     * been fixed on the GL path came back as a bug here: judder, a stale frame
-     * before a new stream, chrome that never composited. Backends differ in how
-     * a frame is drawn and presented, and in nothing else.
-     */
     // Where the video surface was last put, in logical pixels.
     var videoSurfaceRect = IntArray(0)
     // Set when the surface moved or resized, so the frame is presented again
     // even if mpv has nothing new.
     var videoSurfaceStale = true
 
-    fun placeVideoSurface(surface: VideoSubsurface, rect: org.jetbrains.skia.Rect) {
+    fun placeVideoSurface(surface: Subsurface, rect: org.jetbrains.skia.Rect) {
         val ww = IntArray(1); val wh = IntArray(1)
         glfwGetWindowSize(window, ww, wh)
         val scale = if (ww[0] > 0) presenter.width.toFloat() / ww[0] else 1f
@@ -820,138 +797,89 @@ fun main(args: Array<String>) {
         videoSurfaceStale = true
     }
 
-    fun drawGraphiteFrame(presenter: VkPresenter): Boolean {
-            var drew = false
-            val tDispatch = System.nanoTime()
-            if (gLoopStartNs == 0L) gLoopStartNs = tDispatch
-            // On the calling thread, not the scene's. Everything here belongs
-            // to the host now that the scene is published rather than drawn:
-            // its own recorder, its own target, the video handoff, the chrome.
-            // Waiting on the scene thread meant waiting on Compose and on the
-            // Graphite lock it holds, and a host that stops answering the
-            // compositor gets SIGKILLed for being unresponsive.
-            run {
-                val canvas = presenter.beginFrameGraphite()
-                if (canvas != null) {
-                    // No resize handling here: renderOneFrame does it at the
-                    // top, for both backends, and it is the one that also tells
-                    // WPE and UiPipeline. This used to duplicate it because the
-                    // early return skipped it -- which left two places setting
-                    // the scene size, one of them calling GLFW off the main
-                    // thread.
-                    canvas.clear(0x00000000)
-                    val tVideo = System.nanoTime()
-                    val vp = pipeline
-                    val host = videoHost
-                    // The buffer handoff. On a fresh frame the consumer
-                    // inherits mpv's render-done wait, and owes the buffer it
-                    // replaces a consumer-done signal before mpv may write
-                    // there again. Both semaphores ride on Skia's own submit.
-                    var waitSem = 0L
-                    var signalSem = 0L
-                    var retired: VideoPipelineVk.Buffer? = null
-                    var pendingVideo: VideoPipelineVk.DisplayFrame? = null
-                    var pendingRect: org.jetbrains.skia.Rect? = null
-                    when {
-                        !host.hasFile -> gVideoNoFile++
-                        else -> {
-                            // Through the host, not straight to the pipeline:
-                            // it owns the first-frame and stream-change gating
-                            // that the controls page reads as "loading".
-                            val got = host.acquireVulkanFrame()
-                            if (got == null) {
-                                gVideoNoFrame++
-                            } else {
-                                val f = got.frame
-                                // Owed whether or not the frame is drawn.
-                                if (f.fresh) {
-                                    waitSem = f.buffer.semaphore
-                                    retired = f.retired
-                                    signalSem = retired?.glDoneSemaphore ?: 0L
-                                }
-                                if (got.draw) {
-                                    val r = host.videoRect
-                                    pendingVideo = f
-                                    pendingRect = org.jetbrains.skia.Rect
-                                        .makeXYWH(r[0], r[1], r[2], r[3])
-                                }
-                            }
-                        }
+    // The scene buffer the next window present copies.
+    var windowUi: VkPresenter.UiBuffer? = null
+
+    /**
+     * One frame's worth of everything but the window's own present: the video
+     * handoff and its surface, the chrome's surface, and the scene buffer the
+     * window will show.
+     */
+    fun drawFrame(): Boolean {
+        val tDispatch = System.nanoTime()
+        if (gLoopStartNs == 0L) gLoopStartNs = tDispatch
+        val tVideo = System.nanoTime()
+        val vp = pipeline
+        val host = videoHost
+        // The buffer handoff. On a fresh frame the consumer inherits mpv's
+        // render-done wait, and owes the buffer it replaces a consumer-done
+        // signal before mpv may write there again.
+        var waitSem = 0L
+        var signalSem = 0L
+        var retired: VideoPipelineVk.Buffer? = null
+        var pendingVideo: VideoPipelineVk.DisplayFrame? = null
+        var pendingRect: org.jetbrains.skia.Rect? = null
+        when {
+            !host.hasFile -> gVideoNoFile++
+            else -> {
+                // Through the host, not straight to the pipeline: it owns the
+                // first-frame and stream-change gating that the controls page
+                // reads as "loading".
+                val got = host.acquireVulkanFrame()
+                if (got == null) {
+                    gVideoNoFrame++
+                } else {
+                    val f = got.frame
+                    // Owed whether or not the frame is drawn.
+                    if (f.fresh) {
+                        waitSem = f.buffer.semaphore
+                        retired = f.retired
+                        signalSem = retired?.glDoneSemaphore ?: 0L
                     }
-                    val tScene = System.nanoTime()
-                    gVideoNs += tScene - tVideo
-                    // The scene goes into its own layer, and only when it has
-                    // something new. Drawing it on every present cost 9-29ms a
-                    // frame and dropped the loop to 29-67fps; the present now
-                    // costs one image draw whatever Compose is doing.
-                    // The scene is not drawn here. It is rasterized on the
-                    // UI thread and published, and this only ever draws the
-                    // newest one. Compose costs 16-28ms a frame (measured);
-                    // what makes it survivable is never waiting for it.
-                    val tFlush = System.nanoTime()
-                    gSceneNs += tFlush - tScene
-                    // Layer first, then the video underneath it with DST_OVER.
-                    // The scene does not punch its hole here -- measured,
-                    // punches/s=0 on both paths -- so the video's place is
-                    // simply wherever the layer left alpha, and DST_OVER is
-                    // what fills exactly that.
-                    uiPipeline.acquireVkFrame()
-                    presenter.drawUiLayerLatest(canvas)
-                    val pv = pendingVideo
-                    val pr = pendingRect
-                    // The hole stays transparent so the video surface below
-                    // shows through it; everywhere else gets the black.
-                    val hole = if (videoSurface != null && host.hasFile) host.videoRect else null
-                    if (hole != null && hole[2] > 0f && hole[3] > 0f) {
-                        canvas.save()
-                        canvas.clipRect(
-                            org.jetbrains.skia.Rect.makeXYWH(hole[0], hole[1], hole[2], hole[3]),
-                            org.jetbrains.skia.ClipMode.DIFFERENCE,
-                        )
-                        presenter.fillBackground(canvas)
-                        canvas.restore()
-                    } else {
-                        presenter.fillBackground(canvas)
+                    if (got.draw) {
+                        val r = host.videoRect
+                        pendingVideo = f
+                        pendingRect = org.jetbrains.skia.Rect.makeXYWH(r[0], r[1], r[2], r[3])
                     }
-                    chromeLayer.let { l ->
-                        l.update()
-                        l.drawInto(canvas, presenter.width, presenter.height)
-                    }
-                    if (videoSurface != null) {
-                        presenter.flushGraphite(waitSemaphore = 0L, signalSemaphore = 0L)
-                        val frame = pv
-                        if (frame != null && pr != null) {
-                            placeVideoSurface(videoSurface, pr)
-                            if (frame.fresh || videoSurfaceStale) {
-                                videoSurfaceStale = false
-                                presenter.presentVideo(
-                                    image = frame.buffer.image,
-                                    width = frame.buffer.width,
-                                    height = frame.buffer.height,
-                                    waitSemaphore = waitSem,
-                                    signalSemaphore = signalSem,
-                                )
-                            }
-                        } else if (waitSem != 0L || signalSem != 0L) {
-                            // A fresh frame not drawn still owes mpv its handoff.
-                            presenter.presentVideo(0L, 0, 0, waitSem, signalSem)
-                        }
-                    } else {
-                        // Nowhere to show it, but mpv is still owed the handoff.
-                        presenter.flushGraphite(waitSemaphore = waitSem, signalSemaphore = signalSem)
-                    }
-                    // Only now is the signal on the queue, so only now may the
-                    // buffer go back into mpv's rotation. Ordering matters: the
-                    // render thread waits this semaphore on the strength of the
-                    // flag, and a wait whose signal never reached a queue hangs
-                    // the device.
-                    retired?.let { vp.notifyGlDone(it) }
-                    gFlushNs += System.nanoTime() - tFlush
-                    drew = true
                 }
             }
+        }
+        val tScene = System.nanoTime()
+        gVideoNs += tScene - tVideo
+        // The scene is rasterized on the EDT and published; this only ever
+        // takes the newest. Compose costs 16-28ms a frame (measured), and what
+        // makes that survivable is never waiting for it.
+        windowUi = uiPipeline.acquireVkFrame()
+        if (windowUi == null) gUiNull++
+        val tFlush = System.nanoTime()
+        gSceneNs += tFlush - tScene
+        if (chromeLayer.update()) chromeLayer.present()
+        val frame = pendingVideo
+        val rect = pendingRect
+        if (videoSurface != null && frame != null && rect != null) {
+            placeVideoSurface(videoSurface, rect)
+            if (frame.fresh || videoSurfaceStale) {
+                videoSurfaceStale = false
+                presenter.presentVideo(
+                    image = frame.buffer.image,
+                    width = frame.buffer.width,
+                    height = frame.buffer.height,
+                    waitSemaphore = waitSem,
+                    signalSemaphore = signalSem,
+                )
+            }
+        } else if (waitSem != 0L || signalSem != 0L) {
+            // A fresh frame not drawn still owes mpv its handoff.
+            presenter.presentVideo(0L, 0, 0, waitSem, signalSem)
+        }
+        // Only now is the signal on the queue, so only now may the buffer go
+        // back into mpv's rotation. Ordering matters: the render thread waits
+        // this semaphore on the strength of the flag, and a wait whose signal
+        // never reached a queue hangs the device.
+        retired?.let { vp.notifyGlDone(it) }
+        gFlushNs += System.nanoTime() - tFlush
         gDispatchNs += System.nanoTime() - tDispatch
-        if (drew) gFrames++
+        gFrames++
         // Host-side counterpart to the video thread's publish histogram: what
         // each stage of OUR frame costs, and how fast the loop actually turns.
         // "The video is late" is either mpv delivering late or us presenting
@@ -961,15 +889,12 @@ fun main(args: Array<String>) {
             if (gReportNs != 0L && gFrames > 0) {
                 println(
                     ("[wayland-video] host: fps=%.0f video=%.2fms scene=%.2fms " +
-                        "flush=%.2fms present=%.2fms dispatch=%.2fms noFrame=%d " +
-                        "uiDrawn=%d uiNull=%d wrapFail=%d noRec=%d")
+                        "flush=%.2fms present=%.2fms dispatch=%.2fms noFrame=%d uiNull=%d")
                         .format(
                             gFrames / secs,
                             gVideoNs / 1e6 / gFrames, gSceneNs / 1e6 / gFrames,
                             gFlushNs / 1e6 / gFrames, gPresentNs / 1e6 / gFrames,
-                            gDispatchNs / 1e6 / gFrames, gVideoNoFrame,
-                            presenter.uiDrawn, gUiNull,
-                            presenter.uiWrapFailed, presenter.uiNoRecorder,
+                            gDispatchNs / 1e6 / gFrames, gVideoNoFrame, gUiNull,
                         ),
                 )
             }
@@ -977,7 +902,7 @@ fun main(args: Array<String>) {
             gFrames = 0; gVideoNs = 0; gSceneNs = 0; gFlushNs = 0
             gPresentNs = 0; gDispatchNs = 0; gVideoNoFrame = 0; gUiNull = 0
         }
-        return drew
+        return true
     }
 
     /** Returns true if this iteration actually presented a frame. */
@@ -1011,6 +936,7 @@ fun main(args: Array<String>) {
                 // physical, which this scene then draws 1:1.
                 wpeChrome.dispatchScale(scale)
                 wpeChrome.dispatchSize(logicalW, logicalH)
+                chromeSurface?.setDestination(logicalW, logicalH)
             }
         }
 
@@ -1104,6 +1030,12 @@ fun main(args: Array<String>) {
         // This thread never asks the scene anything -- hasInvalidations() would
         // be a cross-thread read of Compose internals. The UI thread's publish
         // is the signal instead.
+        // The hole the scene leaves over the video; a change re-renders it.
+        uiPipeline.hole = if (videoSurface != null && videoHost.hasFile) {
+            videoHost.videoRect.let { r -> listOf(r[0], r[1], r[2], r[3]) }
+        } else {
+            null
+        }
         val uiChanged = uiFrameReady.getAndSet(false)
         val sceneDirty = forceRepaint || uiChanged
         // Stremio's presentation model, completed: while video plays, present
@@ -1126,7 +1058,7 @@ fun main(args: Array<String>) {
         }
 
         var t = System.nanoTime()
-        if (!drawGraphiteFrame(presenter)) return false
+        if (!drawFrame()) return false
         timings.add("composite", System.nanoTime() - t)
 
         // What this present actually put on screen. A run of these with no
@@ -1157,7 +1089,7 @@ fun main(args: Array<String>) {
         }
         nextSwapDueNs += vblankNs
         t = System.nanoTime()
-        presenter.presentGraphite()
+        presenter.presentWindow(windowUi)
         gPresentNs += System.nanoTime() - t
         timings.add("swap", System.nanoTime() - t)
         // The owed repaint is this present of the published layer; left set it
@@ -1198,7 +1130,7 @@ fun main(args: Array<String>) {
     try {
         // SIGINT and SIGTERM take the same road out as the close button.
         // Without this the JVM shuts down under the running loop, the Vulkan
-        // device and the Graphite context are never destroyed, and the driver
+        // device and the Skia context are never destroyed, and the driver
         // faults on the way out -- SIGSEGV on the VMThread at the Exit
         // safepoint. The process then sits in its crash handler writing
         // hs_err, stops answering the compositor's ping, and the user gets an
@@ -1231,8 +1163,8 @@ fun main(args: Array<String>) {
         }.onFailure { println("signals: no handler installed ($it)") }
 
         while (!glfwWindowShouldClose(window) && !quitRequested.get()) {
-            // Input callbacks fire from here, on the main thread, and are
-            // forwarded to the EDT by InputRouter.
+            // Input callbacks fire from here and are forwarded to the EDT by
+            // InputRouter.
             val beforePoll = System.nanoTime()
             // When the last iteration presented, the swap paces us -- on the
             // grid in mode 2, blocking in mode 1. When it did not, there is
@@ -1246,13 +1178,7 @@ fun main(args: Array<String>) {
             applyCursor()
             val afterPoll = System.nanoTime()
             timings.add("poll", afterPoll - beforePoll)
-            java.awt.EventQueue.invokeAndWait {
-                // How long the render task sat in the AWT queue behind Compose's
-                // own work. This is the cost of the main/EDT split, measured
-                // rather than assumed.
-                timings.add("edtWait", System.nanoTime() - afterPoll)
-                presented = renderOneFrame()
-            }
+            presented = renderOneFrame()
         }
     } finally {
         // Teardown runs on a worker so the MAIN thread can keep answering the
@@ -1285,7 +1211,7 @@ fun main(args: Array<String>) {
                 runCatching { com.nuvio.app.stopDesktopRuntime() }
                 if (videoLog) println("[teardown] runtime stopped")
                 // Vulkan is deliberately NOT unwound here. Closing the
-                // Graphite context, its recorders and the device at exit
+                // Skia context, its surfaces and the device at exit
                 // faults inside the driver every way round -- close the
                 // images first and vkDestroyImage faults, close the context
                 // first and _nInvokeFinalizer does. Six orderings, six crash

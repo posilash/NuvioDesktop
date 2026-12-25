@@ -4,44 +4,43 @@ import androidx.compose.ui.graphics.asComposeCanvas
 import androidx.compose.ui.scene.ComposeScene
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntSize
-import kotlinx.coroutines.CoroutineDispatcher
-import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.locks.LockSupport
-import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.Dispatchers
+import java.awt.EventQueue
+import java.lang.reflect.InvocationTargetException
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * The UI half of the host: a dedicated thread that owns the whole Compose
- * scene and its own Graphite recorder.
+ * The UI half of the host: the Compose scene and its own Skia context, on the
+ * AWT event thread, as in stock Compose Desktop.
  *
  * The measured problem it exists to solve: `ComposeScene.render()` is not just
  * a rasterization -- it applies snapshot changes, recomposes, runs effects and
  * then draws, and at fullscreen that whole frame costs 2-70ms. Running it on
  * the thread that also composites and presents means every scene frame delays
  * a video present, which the eye reads as judder (the vsync-gap histogram
- * spreads from a clean 6v/7v pattern to 1v-11v). Freezing the scene fixed the
- * video and froze the app, so the coupling had to be broken rather than tuned.
+ * spreads from a clean 6v/7v pattern to 1v-11v).
  *
- * Here the scene lives entirely on this thread and publishes finished
- * buffers. The presenting thread only ever draws the newest one, at constant
- * cost. Buffers are triple: one being rendered into, one published, one
- * possibly still being read by the presenting thread.
+ * So the scene publishes finished buffers and the presenting thread only ever
+ * draws the newest one, at constant cost. Buffers are triple: one being
+ * rendered into, one published, one possibly still being read by the
+ * presenting thread.
  *
- * Thread ownership is absolute: construction, setContent, size/density changes,
- * input, render and close all happen on [thread]. Nothing else may touch the
- * scene.
+ * Construction, setContent, size/density changes, input, render and close all
+ * happen on the EDT, which is also what Dispatchers.Main and Skiko's
+ * MainUIDispatcher post to.
  */
 class UiPipeline(private val vk: VkPresenter, fps: Int) {
 
     private val lock = Object()
 
-    /** The Compose scene. Only touch it from [thread] (see [post]/[invokeAndWait]). */
+    /** The Compose scene. Only touch it on the EDT (see [post]/[invokeAndWait]). */
     lateinit var scene: ComposeScene
 
     /**
-     * Owns the frame clock in 1.12: recomposition, effects and animations run
-     * from performFrame(), and the scene only draws. Lives here because it must
-     * share the thread and dispatcher the scene is confined to.
+     * Owns the frame clock: recomposition, effects and animations run from
+     * performFrame(), and the scene only draws.
      */
     lateinit var frameRecomposer: androidx.compose.ui.platform.FrameRecomposer
         private set
@@ -53,23 +52,24 @@ class UiPipeline(private val vk: VkPresenter, fps: Int) {
     @Volatile private var sizeDirty = false
 
     @Volatile private var running = true
-    /** Set by Compose's invalidate callback, by resizes, and by posted work. */
+    @Volatile private var closed = false
+    /** Set by Compose's invalidate callback and by resizes. */
     @Volatile private var framePending = true
-    private var thread: Thread? = null
-    private val ready = CountDownLatch(1)
-    @Volatile private var initError: Throwable? = null
+    /** A tick is queued on the EDT or on [clock]. */
+    private val tickScheduled = AtomicBoolean(false)
+    /** Delays the next tick to the frame interval; the tick itself runs on the EDT. */
+    private val clock = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "nuvio-ui-clock").apply { isDaemon = true }
+    }
 
-    /** Work queued for the UI thread: the Compose dispatcher and input both use it. */
-    private val tasks = ConcurrentLinkedQueue<Runnable>()
-
-    /** Called (from this thread) after each publish; wired to wake the host loop. */
+    /** Called (on the EDT) after each publish; wired to wake the host loop. */
     @Volatile var onFrame: (() -> Unit)? = null
 
     // The scene costs 16-28ms a frame (measured), and what makes that
     // survivable is that it is paid HERE and published, never waited on by the
     // thread that presents. Drawing it inside the host's frame instead dropped
     // that loop from 165fps to 22-33.
-    private var vkRecorder: org.jetbrains.skia.gpu.graphite.Recorder? = null
+    private var skia: org.jetbrains.skia.DirectContext? = null
     private val vkBuffers = arrayOfNulls<VkPresenter.UiBuffer>(3)
     private var vkVersion = 0L
     private var vkFront: VkPresenter.UiBuffer? = null
@@ -84,9 +84,21 @@ class UiPipeline(private val vk: VkPresenter, fps: Int) {
         }
     }
 
-    // The chrome used to be composited into this thread's buffer. It is drawn
-    // by the presenting thread now: a Compose frame has no upper bound, and
-    // the controls must not wait on one. See where ChromeLayer is created.
+    /**
+     * Where the video shows through, in framebuffer pixels; null when there is
+     * no video. Everything else the scene leaves transparent is filled black.
+     */
+    @Volatile var hole: List<Float>? = null
+        set(v) {
+            if (v == field) return
+            field = v
+            requestFrame()
+        }
+
+    private val backgroundPaint = org.jetbrains.skia.Paint().apply {
+        color = 0xFF000000.toInt()
+        blendMode = org.jetbrains.skia.BlendMode.DST_OVER
+    }
 
     // Telemetry, read by report(). This is where scene cost is now reported --
     // it no longer exists anywhere on the present path.
@@ -113,43 +125,37 @@ class UiPipeline(private val vk: VkPresenter, fps: Int) {
      */
     fun requestFrame() {
         framePending = true
-        thread?.let { LockSupport.unpark(it) }
+        scheduleTick(0L)
     }
 
-    /** Queue work for the UI thread. */
-    fun post(task: Runnable) {
-        tasks.add(task)
-        thread?.let { LockSupport.unpark(it) }
-    }
-
-    /** Run [block] on the UI thread and wait. Never call this FROM the UI thread. */
-    fun <T> invokeAndWait(block: () -> T): T {
-        if (Thread.currentThread() === thread) return block()
-        val latch = CountDownLatch(1)
-        var result: T? = null
-        var error: Throwable? = null
-        post {
-            try {
-                result = block()
-            } catch (t: Throwable) {
-                error = t
-            } finally {
-                latch.countDown()
-            }
+    /** Queue work for the EDT; dropped once the scene is closed. */
+    fun post(task: Runnable) = EventQueue.invokeLater {
+        if (closed) return@invokeLater
+        try {
+            task.run()
+        } catch (t: Throwable) {
+            System.err.println("[wayland-ui] task failed")
+            t.printStackTrace()
         }
-        latch.await()
-        error?.let { throw it }
+    }
+
+    /** Run [block] on the EDT and wait. */
+    fun <T> invokeAndWait(block: () -> T): T {
+        if (EventQueue.isDispatchThread()) return block()
+        var result: T? = null
+        try {
+            EventQueue.invokeAndWait { result = block() }
+        } catch (e: InvocationTargetException) {
+            throw e.cause ?: e
+        }
         @Suppress("UNCHECKED_CAST")
         return result as T
     }
 
-    /** Coroutine dispatcher for the scene: everything Compose launches lands here. */
-    val dispatcher: CoroutineDispatcher = UiThreadDispatcher { post(it) }
-
     /**
      * New framebuffer size / display scale, in framebuffer pixels. Called from
-     * the presenting thread; the UI thread applies it to the scene and
-     * reallocates its buffers.
+     * the presenting thread; the EDT applies it to the scene and reallocates
+     * its buffers.
      */
     fun resize(width: Int, height: Int, density: Float) {
         if (width == targetWidth && height == targetHeight && density == targetDensity) return
@@ -160,10 +166,7 @@ class UiPipeline(private val vk: VkPresenter, fps: Int) {
         requestFrame()
     }
 
-    /**
-     * Start the thread and build the scene on it. [sceneFactory] runs on the UI
-     * thread.
-     */
+    /** Build the scene on the EDT. Blocks until it exists. */
     fun start(
         width: Int,
         height: Int,
@@ -173,22 +176,26 @@ class UiPipeline(private val vk: VkPresenter, fps: Int) {
         targetWidth = width
         targetHeight = height
         targetDensity = density
-        thread = Thread({ run(sceneFactory) }, "nuvio-ui").apply {
-            isDaemon = true
-            start()
+        try {
+            invokeAndWait {
+                // AWT ends an EDT that sits idle with no window open -- this
+                // host has none -- and the scene and its Skia context belong
+                // to this one.
+                javax.swing.Timer(250) { }.apply { isRepeats = true; start() }
+                frameRecomposer = androidx.compose.ui.platform.FrameRecomposer(Dispatchers.Main) { requestFrame() }
+                scene = sceneFactory(frameRecomposer)
+            }
+        } catch (t: Throwable) {
+            running = false
+            throw IllegalStateException("UI pipeline failed to start", t)
         }
-    }
-
-    /** Blocks until the scene exists (or its construction failed). */
-    fun awaitReady() {
-        ready.await()
-        initError?.let { throw IllegalStateException("UI pipeline failed to start", it) }
+        requestFrame()
     }
 
     fun stop() {
         running = false
-        thread?.let { LockSupport.unpark(it) }
-        thread?.join(15_000)
+        clock.shutdownNow()
+        invokeAndWait { close() }
     }
 
     /** Per-second telemetry line. Scene cost lives here now, not in the present path. */
@@ -216,98 +223,61 @@ class UiPipeline(private val vk: VkPresenter, fps: Int) {
         return line
     }
 
-    // ---- the UI thread ----
+    // ---- the EDT ----
 
-    private fun run(sceneFactory: (androidx.compose.ui.platform.FrameRecomposer) -> ComposeScene) {
-        try {
-            // Claim "main dispatcher thread" BEFORE anything composes: the
-            // lifecycle registries Compose builds during the apply phase assert
-            // against Dispatchers.Main.immediate, and they are constructed the
-            // first time the scene renders. See NuvioMainDispatcher.
-            NuvioMainDispatcher.uiThread = Thread.currentThread()
-            NuvioMainDispatcher.post = { post(it) }
-            // Compose's RectManager compacts its RectList from a debounced
-            // callback posted to Skiko's MainUIDispatcher -- the EDT unless
-            // overridden. Run there, it raced the scene: "LayoutNode N not
-            // found in RectList", then no frame ever rendered again.
-            org.jetbrains.skiko.mainUIDispatcherOverride = NuvioMainDispatcher
-
-            frameRecomposer = androidx.compose.ui.platform.FrameRecomposer(dispatcher) { requestFrame() }
-            scene = sceneFactory(frameRecomposer)
-        } catch (t: Throwable) {
-            initError = t
-            running = false
-            ready.countDown()
-            return
-        }
-        ready.countDown()
-
-        try {
-            loop()
-        } catch (t: Throwable) {
-            System.err.println("[wayland-ui] UI thread died")
-            t.printStackTrace()
-        } finally {
-            // Everything Skia and Compose own here must die on this thread.
-            runCatching { scene.close() }.onFailure { it.printStackTrace() }
-            // The scene buffers hold device memory the presenter is about to
-            // be destroyed with.
-            for (i in vkBuffers.indices) {
-                vkBuffers[i]?.let { vk.destroyUiBuffer(it) }
-                vkBuffers[i] = null
-            }
-            vkFront = null
-            vkDisplayed = null
-            // This thread's own Recorder. Left open, it outlives the Context
-            // the host closes next, and the pair faults in _nInvokeFinalizer
-            // on the way out. Everything Graphite here dies on this thread.
-            runCatching { vkRecorder?.close() }.onFailure { it.printStackTrace() }
-            vkRecorder = null
+    private fun scheduleTick(delayNs: Long) {
+        if (!running || !tickScheduled.compareAndSet(false, true)) return
+        if (delayNs <= 0L) {
+            EventQueue.invokeLater(::tick)
+        } else {
+            runCatching {
+                clock.schedule({ EventQueue.invokeLater(::tick) }, delayNs, TimeUnit.NANOSECONDS)
+            }.onFailure { tickScheduled.set(false) }
         }
     }
 
     private var lastRenderNs = 0L
 
-    private fun loop() {
-        while (running) {
-            drainTasks()
-            if (!running) return
+    private fun tick() {
+        tickScheduled.set(false)
+        if (!running || !framePending) return
 
-            if (!framePending) {
-                // Parked until an invalidation, a chrome frame, a resize or
-                // posted work. The timeout is only a shutdown/robustness
-                // backstop.
-                LockSupport.parkNanos(100_000_000L)
-                continue
-            }
-
-            // Steady cadence rather than a spin: animations keep invalidating,
-            // and without this the thread would rasterize as fast as the GPU
-            // allows and burn a core for frames nobody presents.
-            val now = System.nanoTime()
-            val due = lastRenderNs + frameIntervalNs
-            if (lastRenderNs != 0L && now < due) {
-                LockSupport.parkNanos(due - now)
-                continue
-            }
-
-            // Cleared BEFORE rendering: invalidations raised during the render
-            // (Compose's frame clock resumes animations inside render()) must
-            // re-arm it rather than be swallowed.
-            val sceneWanted = framePending
-            framePending = false
-
-            // Woken for nothing that changed a pixel.
-            if (!sceneWanted && !sizeDirty) continue
-
-            applyPendingSize()
-
-            val w = targetWidth
-            val h = targetHeight
-            if (w <= 0 || h <= 0) continue
-
-            renderVulkanScene(w, h)
+        // Steady cadence rather than a spin: animations keep invalidating,
+        // and without this the scene would rasterize as fast as the GPU
+        // allows and burn a core for frames nobody presents.
+        val now = System.nanoTime()
+        val due = lastRenderNs + frameIntervalNs
+        if (lastRenderNs != 0L && now < due) {
+            scheduleTick(due - now)
+            return
         }
+
+        // Cleared BEFORE rendering: invalidations raised during the render
+        // must re-arm it rather than be swallowed.
+        framePending = false
+        applyPendingSize()
+
+        val w = targetWidth
+        val h = targetHeight
+        if (w <= 0 || h <= 0) return
+
+        renderVulkanScene(w, h)
+    }
+
+    private fun close() {
+        closed = true
+        // Everything Skia and Compose own here must die on this thread.
+        runCatching { scene.close() }.onFailure { it.printStackTrace() }
+        // The scene buffers hold device memory the presenter is about to
+        // be destroyed with.
+        for (i in vkBuffers.indices) {
+            vkBuffers[i]?.let { vk.destroyUiBuffer(it) }
+            vkBuffers[i] = null
+        }
+        vkFront = null
+        vkDisplayed = null
+        skia?.let { ctx -> runCatching { vk.closeUiContext(ctx) }.onFailure { it.printStackTrace() } }
+        skia = null
     }
 
     /** Apply a size/density the host asked for. Only ever on this thread. */
@@ -325,8 +295,8 @@ class UiPipeline(private val vk: VkPresenter, fps: Int) {
 
     private fun renderVulkanScene(w: Int, h: Int) {
         val vkp = vk
-        val rec = vkRecorder ?: vkp.makeUiRecorder()?.also { vkRecorder = it } ?: return
-        val target = pickVkBuffer(vkp, rec, w, h) ?: return
+        val ctx = skia ?: vkp.makeUiContext().also { skia = it }
+        val target = pickVkBuffer(vkp, ctx, w, h) ?: return
 
         lastRenderNs = System.nanoTime()
         val t = lastRenderNs
@@ -334,10 +304,20 @@ class UiPipeline(private val vk: VkPresenter, fps: Int) {
         // A throw from render() used to kill this thread outright, which
         // presents as "the app drew one frame and froze". A scene-side fault
         // now degrades the UI and leaves the host alive.
-        target.surface.canvas.clear(0x00000000)
+        val canvas = target.surface.canvas
+        canvas.clear(0x00000000)
         try {
             frameRecomposer.performFrame(System.nanoTime())
-            scene.draw(target.surface.canvas.asComposeCanvas())
+            scene.draw(canvas.asComposeCanvas())
+            val h = hole
+            if (h != null && h[2] > 0f && h[3] > 0f) {
+                canvas.save()
+                canvas.clipRect(org.jetbrains.skia.Rect.makeXYWH(h[0], h[1], h[2], h[3]), org.jetbrains.skia.ClipMode.DIFFERENCE)
+                canvas.drawPaint(backgroundPaint)
+                canvas.restore()
+            } else {
+                canvas.drawPaint(backgroundPaint)
+            }
         } catch (err: Throwable) {
             if (renderErrors++ == 0L) {
                 firstRenderError = "${err::class.simpleName}: ${err.message}"
@@ -346,10 +326,9 @@ class UiPipeline(private val vk: VkPresenter, fps: Int) {
             }
         }
         val composeNs = System.nanoTime() - t
-        // syncCpu here, on THIS thread: the copy below must see finished
-        // pixels, and blocking the scene thread costs the host nothing.
-        vkp.submitRecorder(rec, syncCpu = true)
-        vkp.copyToUiLayer(target.image, target.width, target.height)
+        // Waited for here, on the EDT: the window copies only finished pixels,
+        // and blocking the scene thread costs the presenter nothing.
+        vkp.submitUi(ctx, target.surface)
 
         val elapsed = System.nanoTime() - t
         renders++
@@ -362,13 +341,13 @@ class UiPipeline(private val vk: VkPresenter, fps: Int) {
         synchronized(lock) { vkFront = target }
         lastGeneration = target.generation
         onFrame?.invoke()
-        if (frameRecomposer.hasPendingWork()) framePending = true
+        if (frameRecomposer.hasPendingWork()) requestFrame()
     }
 
     /** A buffer that is neither published nor displayed, at the right size. */
     private fun pickVkBuffer(
         vkp: VkPresenter,
-        rec: org.jetbrains.skia.gpu.graphite.Recorder,
+        ctx: org.jetbrains.skia.DirectContext,
         w: Int,
         h: Int,
     ): VkPresenter.UiBuffer? = synchronized(lock) {
@@ -387,20 +366,8 @@ class UiPipeline(private val vk: VkPresenter, fps: Int) {
         if (idx < 0) return null
         vkBuffers[idx]?.let { vkp.destroyUiBuffer(it) }
         vkBuffers[idx] = null
-        val made = vkp.createUiBuffer(rec, w, h) ?: return null
+        val made = vkp.createUiBuffer(ctx, w, h) ?: return null
         vkBuffers[idx] = made
         return made
-    }
-
-    private fun drainTasks() {
-        while (true) {
-            val task = tasks.poll() ?: return
-            try {
-                task.run()
-            } catch (t: Throwable) {
-                System.err.println("[wayland-ui] task failed")
-                t.printStackTrace()
-            }
-        }
     }
 }

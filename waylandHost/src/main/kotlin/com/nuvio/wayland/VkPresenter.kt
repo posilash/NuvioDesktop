@@ -21,6 +21,7 @@ import org.lwjgl.vulkan.VkDeviceCreateInfo
 import org.lwjgl.vulkan.EXTExternalMemoryDmaBuf
 import org.lwjgl.vulkan.EXTImageDrmFormatModifier
 import org.lwjgl.vulkan.EXTQueueFamilyForeign
+import org.lwjgl.vulkan.EXTSwapchainColorspace
 import org.lwjgl.vulkan.VkDeviceQueueCreateInfo
 import org.lwjgl.vulkan.VkExtensionProperties
 import org.lwjgl.vulkan.VkExternalMemoryImageCreateInfo
@@ -44,16 +45,16 @@ import org.lwjgl.vulkan.VkSubmitInfo
 import org.lwjgl.vulkan.VkSurfaceCapabilitiesKHR
 import org.lwjgl.vulkan.VkSurfaceFormatKHR
 import org.lwjgl.vulkan.VkSwapchainCreateInfoKHR
-import org.jetbrains.skia.gpu.graphite.wrapBackendTexture
 import java.nio.ByteBuffer
 
 /**
- * Owns the Vulkan device, the window's swapchain and Skia's Graphite context.
+ * Owns the Vulkan device and the swapchains of the window and its subsurfaces.
  *
  * One device carries everything: mpv renders on it ([sharedDevice]), the
- * scene and the web chrome are drawn with Graphite on it, and the video gets
- * its own swapchain on a subsurface ([attachVideoSurface]). Nothing crosses to
- * another API.
+ * scene's Skia context renders on it ([makeUiContext]), the window shows a
+ * copy of the scene, and the video and the web chrome each get a swapchain on
+ * a subsurface of their own ([attachVideoSurface], [attachChromeSurface]).
+ * Nothing crosses to another API, and nothing here draws.
  */
 class VkPresenter(private val window: Long) {
 
@@ -178,8 +179,9 @@ class VkPresenter(private val window: Long) {
 
     private var cmdPool = VK_NULL_HANDLE
     private var cmdBuf: VkCommandBuffer? = null
-    private var auxCmdBuf: VkCommandBuffer? = null
     private var submitFence = VK_NULL_HANDLE
+    /** Signalled behind the scene's submit, so the scene thread waits outside the queue lock. */
+    private var uiFence = VK_NULL_HANDLE
     private var imageAvailable = VK_NULL_HANDLE
     // One per swapchain image, not one shared. The fence only says the command
     // buffer finished; it says nothing about vkQueuePresentKHR having consumed
@@ -191,21 +193,6 @@ class VkPresenter(private val window: Long) {
     private var targetWidth = 0
     private var targetHeight = 0
     private var everSubmitted = false
-
-    // Skia on Vulkan, sharing this device.
-    private var graphiteContext: org.jetbrains.skia.gpu.graphite.GraphiteContext? = null
-    private var recorder: org.jetbrains.skia.gpu.graphite.Recorder? = null
-    private var frameSurface: org.jetbrains.skia.Surface? = null
-    private var frameImageIndex = -1
-    private var wrapFailed = false
-    // Skia renders here, once, and it persists. A swapchain hands back a
-    // different image each frame with undefined contents, and Compose only
-    // paints when it thinks it is dirty -- so drawing straight into the
-    // swapchain leaves stale frames blank. GENERAL throughout, so no layout
-    // transition is ever needed: Skia can render to it and a blit can read it.
-    private var gTargetImage = VK_NULL_HANDLE
-    private var gTargetMemory = VK_NULL_HANDLE
-    private var gSurface: org.jetbrains.skia.Surface? = null
 
     private val videoLog = System.getProperty("nuvio.wayland.videoLog")?.toBoolean() == true
 
@@ -254,15 +241,30 @@ class VkPresenter(private val window: Long) {
             val app = VkApplicationInfo.calloc(s)
                 .sType(VK_STRUCTURE_TYPE_APPLICATION_INFO)
                 .pApplicationName(s.ASCII("nuvio-wayland"))
-                .apiVersion(VK11.VK_API_VERSION_1_1)
+                // 1.3: the device enables 1.2/1.3 features (timeline
+                // semaphores, synchronization2) that libplacebo calls into.
+                // Declaring 1.1 left those entry points null under layers.
+                .apiVersion(org.lwjgl.vulkan.VK13.VK_API_VERSION_1_3)
             // Whatever GLFW says this window system needs: VK_KHR_surface plus
             // the Wayland platform extension.
             val required = glfwGetRequiredInstanceExtensions()
                 ?: error("glfwGetRequiredInstanceExtensions returned null")
+            // The video surface's pass-through colour space comes from
+            // VK_EXT_swapchain_colorspace.
+            val colorspace = EXTSwapchainColorspace.VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME
+            val ic = s.mallocInt(1)
+            vkEnumerateInstanceExtensionProperties(null as CharSequence?, ic, null)
+            val available = VkExtensionProperties.malloc(ic.get(0), s)
+            vkEnumerateInstanceExtensionProperties(null as CharSequence?, ic, available)
+            val names = (0 until required.remaining()).map { required.getStringASCII(required.position() + it) } +
+                listOf(colorspace).filter { want -> available.any { it.extensionNameString() == want } }
+            val extensions = s.mallocPointer(names.size)
+            names.forEach { extensions.put(s.ASCII(it)) }
+            extensions.flip()
             val ici = VkInstanceCreateInfo.calloc(s)
                 .sType(VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO)
                 .pApplicationInfo(app)
-                .ppEnabledExtensionNames(required)
+                .ppEnabledExtensionNames(extensions)
             val pp = s.mallocPointer(1)
             check(vkCreateInstance(ici, null, pp), "vkCreateInstance")
             instance = VkInstance(pp.get(0), ici)
@@ -415,15 +417,6 @@ class VkPresenter(private val window: Long) {
             val pb = s.mallocPointer(1)
             check(vkAllocateCommandBuffers(device, cbi, pb), "vkAllocateCommandBuffers")
             cmdBuf = VkCommandBuffer(pb.get(0), device)
-            // A second, for the one-shot work: layer copies, layout
-            // transitions. They cannot share cmdBuf, because
-            // presentGraphite submits it with a fence and returns while it is
-            // still executing -- resetting it from another thread mid-flight
-            // clobbers the present's own commands, which is why frames landed
-            // intermittently rather than never.
-            check(vkAllocateCommandBuffers(device, cbi, pb), "vkAllocateCommandBuffers(aux)")
-            auxCmdBuf = VkCommandBuffer(pb.get(0), device)
-
             val sci = VkSemaphoreCreateInfo.calloc(s).sType(VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO)
             check(vkCreateSemaphore(device, sci, null, pl), "vkCreateSemaphore(imageAvailable)")
             imageAvailable = pl.get(0)
@@ -431,6 +424,8 @@ class VkPresenter(private val window: Long) {
             val fci = VkFenceCreateInfo.calloc(s).sType(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO)
             check(vkCreateFence(device, fci, null, pl), "vkCreateFence")
             submitFence = pl.get(0)
+            check(vkCreateFence(device, fci, null, pl), "vkCreateFence(ui)")
+            uiFence = pl.get(0)
         }
     }
 
@@ -490,20 +485,10 @@ class VkPresenter(private val window: Long) {
 
             swapWidth = if (caps.currentExtent().width() != -1) caps.currentExtent().width() else width
             swapHeight = if (caps.currentExtent().height() != -1) caps.currentExtent().height() else height
-            // Ask for everything Graphite may need of a render target and keep
-            // only what this surface supports. INPUT_ATTACHMENT matters: its
-            // Vulkan backend reads the destination through one when blending,
-            // which is why Skiko exposes that flag at all. Never request usage
-            // the surface does not advertise -- that fails swapchain creation.
-            swapUsage = caps.supportedUsageFlags() and (
-                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT or
-                    VK_IMAGE_USAGE_SAMPLED_BIT or
-                    VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT or
-                    VK_IMAGE_USAGE_TRANSFER_DST_BIT or
-                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT
-                )
-            check(swapUsage and VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT != 0) {
-                "surface cannot be rendered into: usage=${caps.supportedUsageFlags()}"
+            // The frame arrives as a copy of the scene, never a draw.
+            swapUsage = caps.supportedUsageFlags() and VK_IMAGE_USAGE_TRANSFER_DST_BIT
+            check(swapUsage != 0) {
+                "surface cannot be copied into: usage=${caps.supportedUsageFlags()}"
             }
             // Present mode has to agree with who is pacing. The host paces
             // commits onto the vblank grid itself -- that is what took it from
@@ -541,7 +526,6 @@ class VkPresenter(private val window: Long) {
                 .imageFormat(swapFormat)
                 .imageColorSpace(swapColorSpace)
                 .imageArrayLayers(1)
-                // TRANSFER_DST because the frame arrives as a blit, not a draw.
                 .imageUsage(swapUsage)
                 .imageSharingMode(VK_SHARING_MODE_EXCLUSIVE)
                 .preTransform(caps.currentTransform())
@@ -608,24 +592,20 @@ class VkPresenter(private val window: Long) {
         error("no memory type for $typeBits/$wanted")
     }
 
-    // The UI layer: the copy of UiPipeline's newest published buffer.
+    // The scene's buffers. UiPipeline renders into them with its own Skia
+    // context and publishes the newest; the window gets a copy of it.
     //
     // Drawing the scene straight into the present target meant paying for it on
     // every present -- measured at 9-29ms of Compose per frame, which dropped
     // the host loop from 165fps to 29-67 and left mpv's frames uncollected
-    // (untaken=60-87 per 5s). The scene has to be rasterized on its own cadence
-    // and composited as one image, which is the whole reason UiPipeline exists.
-    private var uiImage = VK_NULL_HANDLE
-    private var uiMemory = VK_NULL_HANDLE
-    private var uiSurface: org.jetbrains.skia.Surface? = null
+    // (untaken=60-87 per 5s). The scene has to be rasterized on its own cadence,
+    // which is the whole reason UiPipeline exists.
 
-    /** Canvas the scene draws into. Null until the layer exists. */
-    fun uiLayerCanvas(): org.jetbrains.skia.Canvas? = uiSurface?.canvas
-
-    /** One scene buffer: a VkImage Skia renders into and can also sample. */
+    /** One scene buffer: a VkImage Skia renders into and the window copies from. */
     class UiBuffer(
         val image: Long,
         val memory: Long,
+        val target: org.jetbrains.skia.BackendRenderTarget,
         val surface: org.jetbrains.skia.Surface,
         val width: Int,
         val height: Int,
@@ -637,77 +617,57 @@ class VkPresenter(private val window: Long) {
         val format: Int,
         val generation: Int,
     ) {
-        /**
-         * Bumped by the scene thread on every render into this buffer.
-         *
-         * The wrap cache is keyed on it, not on [generation]: an SkImage over a
-         * texture is immutable as far as Skia is concerned, so a wrap cached
-         * for the life of the buffer shows whatever was in it the first time
-         * and never updates. That is a screen that draws once and then stops.
-         */
+        /** Bumped by the scene thread on every render into this buffer. */
         @Volatile var version: Long = 0L
     }
 
     private var uiBufferGeneration = 0
 
-    /** A recorder of its own, because a Graphite Recorder belongs to one thread. */
-    fun makeUiRecorder(): org.jetbrains.skia.gpu.graphite.Recorder? =
-        graphiteContext?.makeRecorder()
+    /** A Skia context of the scene thread's own on this device and queue. */
+    fun makeUiContext(): org.jetbrains.skia.DirectContext =
+        org.jetbrains.skia.DirectContext.makeVulkan(
+            instance.address(), physicalDevice.address(), device.address(), queue.address(), queueFamily,
+            org.lwjgl.vulkan.VK.getFunctionProvider().getFunctionAddress("vkGetInstanceProcAddr"),
+            org.lwjgl.vulkan.VK.getFunctionProvider().getFunctionAddress("vkGetDeviceProcAddr"),
+            VK11.VK_API_VERSION_1_1,
+        )
+
+    /** Closing a context waits on the queue, so it takes the queue lock. */
+    fun closeUiContext(ctx: org.jetbrains.skia.DirectContext) = withQueue { ctx.close() }
 
     /**
-     * Snap [rec] and hand it to the GPU. Locked: two recorders feed one
-     * Context, and Context::insertRecording is not thread-safe.
-     *
-     * Not syncCpu -- the caller must not block the GPU here. The scene thread
-     * would stall the queue the video runs on, and the present's own fence is
-     * what orders the frames that matter.
+     * Hand the scene's recorded work to the GPU and wait for it, outside the
+     * queue lock: a fence submitted behind it signals once everything before
+     * it on the queue is done, without holding up mpv or the present.
      */
-    fun submitRecorder(
-        rec: org.jetbrains.skia.gpu.graphite.Recorder,
-        waitSemaphore: Long = VK_NULL_HANDLE,
-        signalSemaphore: Long = VK_NULL_HANDLE,
-        syncCpu: Boolean = false,
-    ) {
-        val gc = graphiteContext ?: return
-        rec.snap().use { recording ->
-            graphiteLock.lock()
-            try {
-                gc.insertRecording(
-                    org.jetbrains.skia.gpu.graphite.InsertRecordingInfo(
-                        recording = recording,
-                        waitSemaphores = backendSemaphores(waitSemaphore),
-                        signalSemaphores = backendSemaphores(signalSemaphore),
-                    ),
-                )
-                withQueue { gc.submit(syncCpu) }
-            } finally {
-                graphiteLock.unlock()
-            }
+    fun submitUi(ctx: org.jetbrains.skia.DirectContext, surface: org.jetbrains.skia.Surface) {
+        ctx.flush(surface)
+        withQueue {
+            ctx.submit(false)
+            vkResetFences(device, uiFence)
+            vkQueueSubmit(queue, null as VkSubmitInfo.Buffer?, uiFence)
         }
+        vkWaitForFences(device, uiFence, true, Long.MAX_VALUE)
     }
 
-    private val graphiteLock = java.util.concurrent.locks.ReentrantLock()
+    // Skia wraps nothing without both transfer bits (GrVkGpu check_image_info).
+    private val uiUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT or VK_IMAGE_USAGE_TRANSFER_SRC_BIT or
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT
 
-    /**
-     * Guards [cmdBuf] and its pool. There is one command buffer, and both the
-     * host (presentGraphite) and the scene thread (transitionToGeneral, when it
-     * allocates a buffer) record into it. Vulkan requires external
-     * synchronisation for both, and without it this segfaults inside
-     * vkCmdPipelineBarrier.
-     */
-    private val cmdLock = java.util.concurrent.locks.ReentrantLock()
-
-    private inline fun <T> withCmd(block: () -> T): T {
-        cmdLock.lock()
-        try { return block() } finally { cmdLock.unlock() }
+    private fun skiaColorFormat(format: Int): org.jetbrains.skia.SurfaceColorFormat? = when (format) {
+        VK_FORMAT_B8G8R8A8_UNORM -> org.jetbrains.skia.SurfaceColorFormat.BGRA_8888
+        VK_FORMAT_R8G8B8A8_UNORM -> org.jetbrains.skia.SurfaceColorFormat.RGBA_8888
+        VK_FORMAT_A2B10G10R10_UNORM_PACK32 -> org.jetbrains.skia.SurfaceColorFormat.RGBA_1010102
+        VK_FORMAT_R16G16B16A16_SFLOAT -> org.jetbrains.skia.SurfaceColorFormat.RGBA_F16
+        else -> null
     }
 
-    /** Allocate a scene buffer for [rec]. Caller owns it until destroyUiBuffer. */
-    fun createUiBuffer(
-        rec: org.jetbrains.skia.gpu.graphite.Recorder,
-        w: Int,
-        h: Int,
-    ): UiBuffer? {
+    /** Allocate a scene buffer for [ctx]. Caller owns it until destroyUiBuffer. */
+    fun createUiBuffer(ctx: org.jetbrains.skia.DirectContext, w: Int, h: Int): UiBuffer? {
+        val colorFormat = skiaColorFormat(swapFormat) ?: run {
+            System.err.println("vk-ui: no Skia colour type for VkFormat $swapFormat")
+            return null
+        }
         var image = VK_NULL_HANDLE
         var memory = VK_NULL_HANDLE
         stackPush().use { s ->
@@ -719,7 +679,7 @@ class VkPresenter(private val window: Long) {
                 .arrayLayers(1)
                 .samples(VK_SAMPLE_COUNT_1_BIT)
                 .tiling(VK_IMAGE_TILING_OPTIMAL)
-                .usage(swapUsage or VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
+                .usage(uiUsage)
                 .sharingMode(VK_SHARING_MODE_EXCLUSIVE)
                 .initialLayout(VK_IMAGE_LAYOUT_UNDEFINED)
             ici.extent().width(w).height(h).depth(1)
@@ -737,245 +697,33 @@ class VkPresenter(private val window: Long) {
             }
             memory = pl.get(0)
             vkBindImageMemory(device, image, memory, 0)
-            transitionToGeneral(image)
         }
-        val info = org.jetbrains.skia.gpu.graphite.VulkanTextureInfo(
-            format = org.jetbrains.skia.gpu.graphite.VulkanFormat(swapFormat),
-            imageUsageFlags = org.jetbrains.skia.gpu.graphite.VulkanImageUsageFlags(
-                swapUsage or VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-            ),
+        // Skia owns the layout from here: it takes the image from UNDEFINED
+        // and leaves it in COLOR_ATTACHMENT_OPTIMAL after drawing, which is
+        // what presentWindow expects and restores.
+        val target = org.jetbrains.skia.BackendRenderTarget.makeVulkan(
+            w, h, image, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_LAYOUT_UNDEFINED, swapFormat, uiUsage, 1, 1,
         )
-        fun tex() = org.jetbrains.skia.gpu.graphite.BackendTexture.makeVulkan(
-            width = w, height = h, textureInfo = info,
-            imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-            queueFamilyIndex = queueFamily, imagePtr = image,
+        val surface = org.jetbrains.skia.Surface.makeFromBackendRenderTarget(
+            ctx, target, org.jetbrains.skia.SurfaceOrigin.TOP_LEFT, colorFormat, null,
         )
-        // Only the surface here. The image the host samples is wrapped by the
-        // HOST's recorder, on the host's thread -- a Recorder belongs to one
-        // thread, and building it here (on the scene thread) is a cross-thread
-        // use that yields no scene at all.
-        val surface = org.jetbrains.skia.Surface.wrapBackendTexture(rec, tex(), null, null)
         if (surface == null) {
+            target.close()
             vkFreeMemory(device, memory, null)
             vkDestroyImage(device, image, null)
             return null
         }
-        return UiBuffer(image, memory, surface, w, h, swapFormat, ++uiBufferGeneration)
+        return UiBuffer(image, memory, target, surface, w, h, swapFormat, ++uiBufferGeneration)
     }
 
     fun destroyUiBuffer(b: UiBuffer) {
         // Our queue only: a device-wide wait would reach into mpv's as well,
         // and needs every queue externally synchronised to be legal.
         withQueue { vkQueueWaitIdle(queue) }
-        // uiImages is NOT touched here. This runs on the scene thread, and that
-        // map belongs to the host's -- a plain HashMap mutated from both is
-        // heap corruption ("malloc(): unaligned tcache chunk"). The host evicts
-        // by generation on its own, and can never be drawing this buffer: only
-        // one that is neither published nor displayed is ever destroyed.
         b.surface.close()
+        b.target.close()
         vkFreeMemory(device, b.memory, null)
         vkDestroyImage(device, b.image, null)
-    }
-
-    private fun createUiLayer(w: Int, h: Int) {
-        val rec = recorder ?: return
-        stackPush().use { s ->
-            val ici = VkImageCreateInfo.calloc(s)
-                .sType(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO)
-                .imageType(VK_IMAGE_TYPE_2D)
-                .format(swapFormat)
-                .mipLevels(1)
-                .arrayLayers(1)
-                .samples(VK_SAMPLE_COUNT_1_BIT)
-                .tiling(VK_IMAGE_TILING_OPTIMAL)
-                .usage(swapUsage or VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
-                .sharingMode(VK_SHARING_MODE_EXCLUSIVE)
-                .initialLayout(VK_IMAGE_LAYOUT_UNDEFINED)
-            ici.extent().width(w).height(h).depth(1)
-            val pl = s.mallocLong(1)
-            check(vkCreateImage(device, ici, null, pl), "vkCreateImage(ui layer)")
-            uiImage = pl.get(0)
-            val mr = VkMemoryRequirements.calloc(s)
-            vkGetImageMemoryRequirements(device, uiImage, mr)
-            val ai = VkMemoryAllocateInfo.calloc(s)
-                .sType(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
-                .allocationSize(mr.size())
-                .memoryTypeIndex(findMemoryType(mr.memoryTypeBits(), VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
-            check(vkAllocateMemory(device, ai, null, pl), "vkAllocateMemory(ui layer)")
-            uiMemory = pl.get(0)
-            check(vkBindImageMemory(device, uiImage, uiMemory, 0), "vkBindImageMemory(ui layer)")
-            transitionToGeneral(uiImage)
-        }
-        // No Surface over this image. It is a copy destination and a sampling
-        // source only -- the scene renders into its own buffers now. Wrapping
-        // one texture as both a render target and an image in the same recorder
-        // is a read-write hazard, and Graphite answers it by discarding the
-        // whole recording without a word.
-    }
-
-    private fun destroyUiLayer() {
-        // The wraps are NOT closed one by one. Skia reports them open, and
-        // closing them anyway segfaults in _nInvokeFinalizer during teardown --
-        // the Graphite context owns these resources and releases them when it
-        // closes, which is the only ordering that survives. Dropping the
-        // references is enough; nothing else here reads them again.
-        uiImages.clear()
-        uiLayerVersion = 0L
-        uiSurface?.close(); uiSurface = null
-        if (uiImage != VK_NULL_HANDLE) { vkDestroyImage(device, uiImage, null); uiImage = VK_NULL_HANDLE }
-        if (uiMemory != VK_NULL_HANDLE) { vkFreeMemory(device, uiMemory, null); uiMemory = VK_NULL_HANDLE }
-    }
-
-    /** UNDEFINED -> GENERAL, once, for an image Skia will render into. */
-    private fun transitionToGeneral(image: Long) = withCmd {
-        withQueue {
-        stackPush().use { s ->
-            val cb = auxCmdBuf ?: return@use
-            vkResetCommandBuffer(cb, 0)
-            val bi = VkCommandBufferBeginInfo.calloc(s)
-                .sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)
-                .flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)
-            vkBeginCommandBuffer(cb, bi)
-            val b = VkImageMemoryBarrier.calloc(1, s)
-            b.get(0).sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER)
-                .oldLayout(VK_IMAGE_LAYOUT_UNDEFINED)
-                .newLayout(VK_IMAGE_LAYOUT_GENERAL)
-                .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
-                .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
-                .image(image)
-                .srcAccessMask(0)
-                .dstAccessMask(VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT)
-                .subresourceRange {
-                    it.aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).baseMipLevel(0)
-                        .levelCount(1).baseArrayLayer(0).layerCount(1)
-                }
-            vkCmdPipelineBarrier(
-                cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, null, null, b,
-            )
-            vkEndCommandBuffer(cb)
-            val si = VkSubmitInfo.calloc(s)
-                .sType(VK_STRUCTURE_TYPE_SUBMIT_INFO)
-                .pCommandBuffers(s.pointers(cb))
-            vkQueueSubmit(queue, si, VK_NULL_HANDLE)
-            vkQueueWaitIdle(queue)
-        }
-        }
-    }
-
-    private fun createGraphiteTarget(w: Int, h: Int) {
-        val rec = recorder ?: return
-        stackPush().use { s ->
-            val ici = VkImageCreateInfo.calloc(s)
-                .sType(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO)
-                .imageType(VK_IMAGE_TYPE_2D)
-                .format(swapFormat)
-                .mipLevels(1)
-                .arrayLayers(1)
-                .samples(VK_SAMPLE_COUNT_1_BIT)
-                .tiling(VK_IMAGE_TILING_OPTIMAL)
-                .usage(swapUsage or VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
-                .sharingMode(VK_SHARING_MODE_EXCLUSIVE)
-                .initialLayout(VK_IMAGE_LAYOUT_UNDEFINED)
-            ici.extent().width(w).height(h).depth(1)
-            val pl = s.mallocLong(1)
-            check(vkCreateImage(device, ici, null, pl), "vkCreateImage(graphite target)")
-            gTargetImage = pl.get(0)
-            val mr = VkMemoryRequirements.calloc(s)
-            vkGetImageMemoryRequirements(device, gTargetImage, mr)
-            val ai = VkMemoryAllocateInfo.calloc(s)
-                .sType(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
-                .allocationSize(mr.size())
-                .memoryTypeIndex(findMemoryType(mr.memoryTypeBits(), VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
-            check(vkAllocateMemory(device, ai, null, pl), "vkAllocateMemory(graphite target)")
-            gTargetMemory = pl.get(0)
-            check(vkBindImageMemory(device, gTargetImage, gTargetMemory, 0), "vkBindImageMemory")
-
-            // Once into GENERAL, and it stays there for good.
-            val cb = cmdBuf ?: return
-            vkResetCommandBuffer(cb, 0)
-            val bi = VkCommandBufferBeginInfo.calloc(s)
-                .sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)
-                .flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)
-            vkBeginCommandBuffer(cb, bi)
-            val b = VkImageMemoryBarrier.calloc(1, s)
-            b.get(0).sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER)
-                .oldLayout(VK_IMAGE_LAYOUT_UNDEFINED)
-                .newLayout(VK_IMAGE_LAYOUT_GENERAL)
-                .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
-                .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
-                .image(gTargetImage)
-                .srcAccessMask(0)
-                .dstAccessMask(VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT)
-                .subresourceRange {
-                    it.aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).baseMipLevel(0)
-                        .levelCount(1).baseArrayLayer(0).layerCount(1)
-                }
-            vkCmdPipelineBarrier(
-                cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, null, null, b,
-            )
-            vkEndCommandBuffer(cb)
-            val si = VkSubmitInfo.calloc(s)
-                .sType(VK_STRUCTURE_TYPE_SUBMIT_INFO)
-                .pCommandBuffers(s.pointers(cb))
-            vkQueueSubmit(queue, si, VK_NULL_HANDLE)
-            vkQueueWaitIdle(queue)
-        }
-
-        val info = org.jetbrains.skia.gpu.graphite.VulkanTextureInfo(
-            format = org.jetbrains.skia.gpu.graphite.VulkanFormat(swapFormat),
-            imageUsageFlags = org.jetbrains.skia.gpu.graphite.VulkanImageUsageFlags(
-                swapUsage or VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-            ),
-        )
-        val tex = org.jetbrains.skia.gpu.graphite.BackendTexture.makeVulkan(
-            width = w, height = h, textureInfo = info,
-            imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-            queueFamilyIndex = queueFamily, imagePtr = gTargetImage,
-        )
-        gSurface = org.jetbrains.skia.Surface.wrapBackendTexture(rec, tex, null, null)
-        if (gSurface == null) {
-            System.err.println("vk-graphite: Skia refused the render target (format=$swapFormat)")
-        }
-        createUiLayer(w, h)
-    }
-
-    /** Bring up Skia's Vulkan backend on this device. */
-    fun initGraphite() {
-        val gc = org.jetbrains.skia.gpu.graphite.GraphiteContext.makeVulkan(
-            instance.address(), physicalDevice.address(), device.address(),
-            queue.address(), queueFamily, VK11.VK_API_VERSION_1_1,
-        )
-        graphiteContext = gc
-        recorder = gc.makeRecorder()
-        createGraphiteTarget(swapWidth, swapHeight)
-        println("vk-graphite: Skia is rendering with Vulkan on $deviceName")
-    }
-
-    /**
-     * Acquire the next image and wrap it as a Skia surface. The canvas returned
-     * draws directly into what will be presented -- no intermediate image, no
-     * export, no blit. Null means the frame should be skipped.
-     */
-    fun beginFrameGraphite(): org.jetbrains.skia.Canvas? {
-        val (ww, wh) = windowSize()
-        if (ww > 0 && wh > 0 && (ww != swapWidth || wh != swapHeight)) {
-            rebuild()
-            destroyGraphiteTarget()
-            createGraphiteTarget(swapWidth, swapHeight)
-            return null
-        }
-        return gSurface?.canvas
-    }
-
-    private fun destroyGraphiteTarget() {
-        vkDeviceWaitIdle(device)
-        destroyUiLayer()
-        gSurface?.close()
-        gSurface = null
-        if (gTargetImage != VK_NULL_HANDLE) { vkDestroyImage(device, gTargetImage, null); gTargetImage = VK_NULL_HANDLE }
-        if (gTargetMemory != VK_NULL_HANDLE) { vkFreeMemory(device, gTargetMemory, null); gTargetMemory = VK_NULL_HANDLE }
     }
 
     /**
@@ -994,25 +742,77 @@ class VkPresenter(private val window: Long) {
         val height: Int,
     )
 
-    /** A frame of [buffer] wrapped for Skia; [retireChromeImage] closes the wrap only. */
-    class ChromeImage(
-        val buffer: ChromeBuffer,
-        val skia: org.jetbrains.skia.Image,
-    ) {
-        val width: Int get() = buffer.width
-        val height: Int get() = buffer.height
-    }
-
     /**
-     * Import a WPE dmabuf as a sampleable VkImage and wrap it for Skia.
+     * Import a WPE dmabuf as a VkImage the chrome's surface is blitted from.
      *
      * The buffer arrives as a dmabuf, which is what EGL_MESA_image_dma_buf_export
-     * produces and VK_EXT_external_memory_dma_buf consumes. Zero-copy: nothing
-     * is read back or uploaded, the page's own buffer is sampled where it lies.
+     * produces and VK_EXT_external_memory_dma_buf consumes. Nothing is read
+     * back or uploaded; the page's own buffer is the blit's source.
      *
      * The fd is consumed on success -- importing transfers ownership -- and
      * closed by the caller on failure.
      */
+    /**
+     * The DRM modifiers a dmabuf of [fourcc] can be imported with and blitted
+     * from, in the driver's order. WebKit is offered only these: left to
+     * itself it picked NVIDIA's compressed layout, which Vulkan does not
+     * list, and importing that is undefined.
+     */
+    fun importableModifiers(fourcc: Int): List<Long> {
+        val format = drmFourccToVk(fourcc)
+        if (!dmabufImportSupported || format == 0) return emptyList()
+        return stackPush().use { s ->
+            val list = org.lwjgl.vulkan.VkDrmFormatModifierPropertiesListEXT.calloc(s)
+                .sType(EXTImageDrmFormatModifier.VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT)
+            val fp = org.lwjgl.vulkan.VkFormatProperties2.calloc(s)
+                .sType(VK11.VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2)
+                .pNext(list.address())
+            VK11.vkGetPhysicalDeviceFormatProperties2(physicalDevice, format, fp)
+            val n = list.drmFormatModifierCount()
+            if (n == 0) return@use emptyList()
+            // Read-only in LWJGL, so the array is handed over by address.
+            val raw = s.calloc(8, org.lwjgl.vulkan.VkDrmFormatModifierPropertiesEXT.SIZEOF * n)
+            org.lwjgl.system.MemoryUtil.memPutAddress(
+                list.address() + org.lwjgl.vulkan.VkDrmFormatModifierPropertiesListEXT.PDRMFORMATMODIFIERPROPERTIES,
+                org.lwjgl.system.MemoryUtil.memAddress(raw),
+            )
+            VK11.vkGetPhysicalDeviceFormatProperties2(physicalDevice, format, fp)
+            val props = org.lwjgl.vulkan.VkDrmFormatModifierPropertiesEXT.create(org.lwjgl.system.MemoryUtil.memAddress(raw), n)
+            val needed = VK11.VK_FORMAT_FEATURE_TRANSFER_SRC_BIT or VK_FORMAT_FEATURE_BLIT_SRC_BIT or
+                VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
+            (0 until n).map { props.get(it) }
+                .filter { it.drmFormatModifierPlaneCount() == 1 && it.drmFormatModifierTilingFeatures() and needed == needed }
+                .map { it.drmFormatModifier() }
+                .filter { importable(format, it, s) }
+        }
+    }
+
+    private fun importable(format: Int, modifier: Long, s: org.lwjgl.system.MemoryStack): Boolean {
+        val mi = org.lwjgl.vulkan.VkPhysicalDeviceImageDrmFormatModifierInfoEXT.calloc(s)
+            .sType(EXTImageDrmFormatModifier.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT)
+            .drmFormatModifier(modifier)
+            .sharingMode(VK_SHARING_MODE_EXCLUSIVE)
+        val ei = org.lwjgl.vulkan.VkPhysicalDeviceExternalImageFormatInfo.calloc(s)
+            .sType(VK11.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO)
+            .pNext(mi.address())
+            .handleType(EXTExternalMemoryDmaBuf.VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
+        val fi = org.lwjgl.vulkan.VkPhysicalDeviceImageFormatInfo2.calloc(s)
+            .sType(VK11.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2)
+            .pNext(ei.address())
+            .format(format)
+            .type(VK_IMAGE_TYPE_2D)
+            .tiling(EXTImageDrmFormatModifier.VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
+            .usage(VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
+        val ep = org.lwjgl.vulkan.VkExternalImageFormatProperties.calloc(s)
+            .sType(VK11.VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES)
+        val ip = org.lwjgl.vulkan.VkImageFormatProperties2.calloc(s)
+            .sType(VK11.VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2)
+            .pNext(ep.address())
+        return VK11.vkGetPhysicalDeviceImageFormatProperties2(physicalDevice, fi, ip) == VK_SUCCESS &&
+            ep.externalMemoryProperties().externalMemoryFeatures() and
+            VK11.VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT != 0
+    }
+
     fun importChromeBuffer(d: WpeChrome.Dmabuf): ChromeBuffer? {
         if (!dmabufImportSupported) return null
         val format = drmFourccToVk(d.fourcc)
@@ -1052,7 +852,7 @@ class VkPresenter(private val window: Long) {
                 .arrayLayers(1)
                 .samples(VK_SAMPLE_COUNT_1_BIT)
                 .tiling(EXTImageDrmFormatModifier.VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
-                .usage(VK_IMAGE_USAGE_SAMPLED_BIT)
+                .usage(VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
                 .sharingMode(VK_SHARING_MODE_EXCLUSIVE)
                 .initialLayout(VK_IMAGE_LAYOUT_UNDEFINED)
             ici.extent().width(d.width).height(d.height).depth(1)
@@ -1117,51 +917,15 @@ class VkPresenter(private val window: Long) {
             if (lastChromeSize != (d.width shl 16 or d.height)) {
                 lastChromeSize = d.width shl 16 or d.height
                 println(
-                    "vk-dmabuf: chrome ${d.width}x${d.height} -> target ${swapWidth}x$swapHeight" +
-                        (if (d.width != swapWidth || d.height != swapHeight) " (UPSCALED)" else " (1:1)") +
-                        " fourcc=0x${d.fourcc.toString(16)}",
+                    "vk-dmabuf: chrome ${d.width}x${d.height} window ${swapWidth}x$swapHeight " +
+                        "fourcc=0x${d.fourcc.toString(16)}",
                 )
             }
             return ChromeBuffer(vkImage, memory, format, d.width, d.height)
         }
     }
 
-    /**
-     * Wrap [b]'s current contents for Skia. Per frame, and cheap: no memory
-     * is allocated or mapped here.
-     */
-    fun wrapChromeBuffer(b: ChromeBuffer): ChromeImage? {
-        val rec = recorder ?: return null
-        val info = org.jetbrains.skia.gpu.graphite.VulkanTextureInfo(
-            format = org.jetbrains.skia.gpu.graphite.VulkanFormat(b.format),
-            imageUsageFlags = org.jetbrains.skia.gpu.graphite.VulkanImageUsageFlags(
-                VK_IMAGE_USAGE_SAMPLED_BIT,
-            ),
-        )
-        val tex = org.jetbrains.skia.gpu.graphite.BackendTexture.makeVulkan(
-            width = b.width,
-            height = b.height,
-            textureInfo = info,
-            // UNDEFINED, and left to Skia to transition when it samples.
-            // Doing it here means a submit and a queue wait per chrome
-            // frame, which stalls a queue the video is running at 165fps.
-            imageLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-            queueFamilyIndex = queueFamily,
-            imagePtr = b.vkImage,
-        )
-        val skia = org.jetbrains.skia.Image.wrapBackendTexture(
-            recorder = rec,
-            backendTexture = tex,
-            // WebKit's output is premultiplied, same as Compose's.
-            alphaType = org.jetbrains.skia.ColorAlphaType.PREMUL,
-            colorSpace = null,
-            originTopLeft = true,
-        ) ?: return null
-        return ChromeImage(b, skia)
-    }
-
     private var frameCounter = 0L
-    private val retiredChrome = ArrayDeque<Pair<Long, ChromeImage>>()
     private val retiredChromeBuffers = ArrayDeque<Pair<Long, ChromeBuffer>>()
 
     /** Free [b] once no frame still in flight can be sampling it. */
@@ -1169,21 +933,7 @@ class VkPresenter(private val window: Long) {
         retiredChromeBuffers.addLast(frameCounter to b)
     }
 
-    /**
-     * Hand back a chrome frame the successor replaced.
-     *
-     * Deferred, not destroyed: with an async submit the GPU may still be
-     * reading it. presentGraphite waits on the previous submit's fence, so
-     * three frames later it is certainly done.
-     */
-    fun retireChromeImage(c: ChromeImage) {
-        retiredChrome.addLast(frameCounter to c)
-    }
-
     private fun drainRetiredChrome() {
-        while (retiredChrome.isNotEmpty() && frameCounter - retiredChrome.first().first > 3) {
-            destroyChromeImage(retiredChrome.removeFirst().second)
-        }
         while (retiredChromeBuffers.isNotEmpty() && frameCounter - retiredChromeBuffers.first().first > 3) {
             val b = retiredChromeBuffers.removeFirst().second
             vkFreeMemory(device, b.memory, null)
@@ -1191,161 +941,6 @@ class VkPresenter(private val window: Long) {
         }
     }
 
-    fun destroyChromeImage(c: ChromeImage) {
-        // No wait here on purpose. This is only ever called for the frame the
-        // successor replaces, and [flushGraphite] submits with syncCpu, so the
-        // GPU finished with it before the frame that retires it even began.
-        // A vkDeviceWaitIdle instead would stall the queue at chrome frame
-        // rate -- on the queue the video is running at 165fps.
-        c.skia.close()
-    }
-
-    /** Host thread only. See destroyUiBuffer for why that matters. */
-    private val uiImages = HashMap<Long, org.jetbrains.skia.Image>()
-
-    /**
-     * Draw a published scene buffer, 1:1 over the target.
-     *
-     * The wrap is built here, with the host's recorder, on the host's thread,
-     * and cached by generation exactly as the video wraps are.
-     */
-    @Volatile private var uiLayerVersion = 0L
-
-    /**
-     * Copy a finished scene buffer into the host's own layer image.
-     *
-     * A Graphite Image wrapped by one Recorder cannot be drawn by another: the
-     * draw does not fail, it discards the entire recording, so the frame comes
-     * out empty and every counter still reads healthy. Measured -- the scene
-     * buffer had content while the target was zero including alpha, and
-     * removing this one draw brought the target back.
-     *
-     * So the pixels cross by vkCmdCopyImage instead, into an image the host's
-     * recorder owns, and no texture is ever shared between recorders. One
-     * full-screen copy per published scene frame, on the scene's thread.
-     */
-    fun copyToUiLayer(src: Long, w: Int, h: Int): Boolean {
-        if (uiImage == VK_NULL_HANDLE) return false
-        if (w != swapWidth || h != swapHeight) return false
-        withCmd {
-            withQueue {
-                stackPush().use { s ->
-                    val cb = auxCmdBuf ?: return@use
-                    vkResetCommandBuffer(cb, 0)
-                    val bi = VkCommandBufferBeginInfo.calloc(s)
-                        .sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)
-                        .flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)
-                    vkBeginCommandBuffer(cb, bi)
-                    val region = org.lwjgl.vulkan.VkImageCopy.calloc(1, s)
-                    region.get(0).srcSubresource()
-                        .aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
-                        .mipLevel(0).baseArrayLayer(0).layerCount(1)
-                    region.get(0).dstSubresource()
-                        .aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
-                        .mipLevel(0).baseArrayLayer(0).layerCount(1)
-                    region.get(0).extent().set(w, h, 1)
-                    vkCmdCopyImage(
-                        cb, src, VK_IMAGE_LAYOUT_GENERAL,
-                        uiImage, VK_IMAGE_LAYOUT_GENERAL, region,
-                    )
-                    vkEndCommandBuffer(cb)
-                    val si = VkSubmitInfo.calloc(s)
-                        .sType(VK_STRUCTURE_TYPE_SUBMIT_INFO)
-                        .pCommandBuffers(s.pointers(cb))
-                    vkQueueSubmit(queue, si, VK_NULL_HANDLE)
-                    vkQueueWaitIdle(queue)
-                }
-            }
-        }
-        uiLayerVersion++
-        return true
-    }
-
-    /** Draw the newest scene pixels. The wrap is the host's, over the host's image. */
-    fun drawUiLayerLatest(canvas: org.jetbrains.skia.Canvas) {
-        val rec = recorder ?: run { uiNoRecorder++; return }
-        if (uiImage == VK_NULL_HANDLE || uiLayerVersion == 0L) return
-        val key = uiLayerVersion
-        val img = uiImages[key] ?: run {
-            val info = org.jetbrains.skia.gpu.graphite.VulkanTextureInfo(
-                format = org.jetbrains.skia.gpu.graphite.VulkanFormat(swapFormat),
-                imageUsageFlags = org.jetbrains.skia.gpu.graphite.VulkanImageUsageFlags(
-                    swapUsage or VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                ),
-            )
-            val tex = org.jetbrains.skia.gpu.graphite.BackendTexture.makeVulkan(
-                width = swapWidth, height = swapHeight, textureInfo = info,
-                imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-                queueFamilyIndex = queueFamily, imagePtr = uiImage,
-            )
-            val made = org.jetbrains.skia.Image.wrapBackendTexture(
-                recorder = rec,
-                backendTexture = tex,
-                alphaType = org.jetbrains.skia.ColorAlphaType.PREMUL,
-                colorSpace = null,
-                originTopLeft = true,
-            ) ?: run { uiWrapFailed++; return }
-            uiImages.keys.filter { it < key - 2 }.forEach { uiImages.remove(it)?.close() }
-            uiImages[key] = made
-            made
-        }
-        canvas.drawImage(img, 0f, 0f)
-        uiDrawn++
-    }
-
-    var uiDrawn = 0L; private set
-    var uiWrapFailed = 0L; private set
-    var uiNoRecorder = 0L; private set
-
-    fun drawUiBuffer(canvas: org.jetbrains.skia.Canvas, b: UiBuffer) {
-        val rec = recorder ?: run { uiNoRecorder++; return }
-        val key = b.version
-        val img = uiImages[key] ?: run {
-            val info = org.jetbrains.skia.gpu.graphite.VulkanTextureInfo(
-                format = org.jetbrains.skia.gpu.graphite.VulkanFormat(swapFormat),
-                imageUsageFlags = org.jetbrains.skia.gpu.graphite.VulkanImageUsageFlags(
-                    swapUsage or VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                ),
-            )
-            val tex = org.jetbrains.skia.gpu.graphite.BackendTexture.makeVulkan(
-                width = b.width, height = b.height, textureInfo = info,
-                imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-                queueFamilyIndex = queueFamily, imagePtr = b.image,
-            )
-            val made = org.jetbrains.skia.Image.wrapBackendTexture(
-                recorder = rec,
-                backendTexture = tex,
-                alphaType = org.jetbrains.skia.ColorAlphaType.PREMUL,
-                colorSpace = null,
-                originTopLeft = true,
-            ) ?: run { uiWrapFailed++; return }
-            uiImages.keys.filter { it < key - 3 }
-                .forEach { uiImages.remove(it)?.close() }
-            uiImages[key] = made
-            made
-        }
-        canvas.drawImage(img, 0f, 0f)
-        uiDrawn++
-    }
-
-    /** True once the layer exists and can actually carry transparency. */
-    val uiLayerHasAlpha: Boolean
-        get() = uiSurface?.imageInfo?.colorInfo?.alphaType !=
-            org.jetbrains.skia.ColorAlphaType.OPAQUE
-
-    /** Chrome sits above everything the scene drew, so plain source-over. */
-    fun drawChromeImage(canvas: org.jetbrains.skia.Canvas, c: ChromeImage, dst: org.jetbrains.skia.Rect) {
-        canvas.drawImageRect(
-            c.skia,
-            org.jetbrains.skia.Rect.makeWH(c.width.toFloat(), c.height.toFloat()),
-            dst,
-            org.jetbrains.skia.SamplingMode.LINEAR,
-            chromePaint,
-            true,
-        )
-    }
-
-    private val chromePaint = org.jetbrains.skia.Paint()
     private var chromeImportFailed = false
     private var lastChromeSize = -1
 
@@ -1358,345 +953,403 @@ class VkPresenter(private val window: Long) {
         else -> 0
     }
 
-    private val backgroundPaint = org.jetbrains.skia.Paint().apply {
-        color = 0xFF000000.toInt()
-        blendMode = org.jetbrains.skia.BlendMode.DST_OVER
-    }
+    // ---- The subsurfaces' swapchains ---------------------------------------
 
-    /** Opaque black behind everything already drawn. */
-    fun fillBackground(canvas: org.jetbrains.skia.Canvas) {
-        canvas.drawPaint(backgroundPaint)
-    }
-
-    private val wrappedSemaphores =
-        HashMap<Long, org.jetbrains.skia.gpu.graphite.BackendSemaphore>()
-
-    /**
-     * Hand Skia's recorded work to the GPU. Runs wherever the scene lives --
-     * every Skia object here belongs to that thread -- and is paired with
-     * [presentGraphite], which touches only Vulkan and runs on the loop.
-     */
-    fun flushGraphite(waitSemaphore: Long = VK_NULL_HANDLE, signalSemaphore: Long = VK_NULL_HANDLE) {
-        val rec = recorder ?: return
-        if (gTargetImage == VK_NULL_HANDLE) return
-        // Through the same lock the scene thread uses. Two recorders feed one
-        // Context, and Context::insertRecording is not thread-safe: leaving
-        // this call outside the lock lost the device (QueueSubmit -> -4) and
-        // took the driver down with it.
-        // NOT syncCpu. This submit waits on mpv's render-done semaphore, so
-        // syncing the CPU here blocks the host until mpv has rendered -- while
-        // holding the lock the scene thread needs, which starves it to 0
-        // frames. The present's own fence is what paces us.
-        submitRecorder(rec, waitSemaphore, signalSemaphore, syncCpu = false)
-    }
-
-    /**
-     * BackendSemaphore wrappers, cached by handle. mpv rotates a fixed set, and
-     * a wrapper is a native object freed from a cleaner -- building one per
-     * frame is the same leak the backdrop's RenderEffect was.
-     */
-    private fun backendSemaphores(
-        sem: Long,
-    ): Array<org.jetbrains.skia.gpu.graphite.BackendSemaphore> {
-        if (sem == VK_NULL_HANDLE) return emptyArray()
-        return arrayOf(
-            wrappedSemaphores.getOrPut(sem) {
-                org.jetbrains.skia.gpu.graphite.BackendSemaphore.makeVulkan(sem)
-            },
-        )
-    }
-
-    // ---- The video's own surface -------------------------------------------
-
-    private var vsSurface = VK_NULL_HANDLE
-    private var vsSwapchain = VK_NULL_HANDLE
-    private var vsImages = LongArray(0)
-    private var vsRenderFinished = LongArray(0)
-    private var vsImageAvailable = VK_NULL_HANDLE
-    private var vsFence = VK_NULL_HANDLE
-    private var vsCmd: VkCommandBuffer? = null
-    private var vsSubmitted = false
-    private var vsWidth = 0
-    private var vsHeight = 0
-    private var vsBuiltFormat: VideoFormat? = null
-
-    /** Colour spaces the video surface can be presented in. */
-    var videoOfferedColorSpaces: Set<Int> = emptySet()
-        private set
-
-    /** The video swapchain's colour space, and whether it needs 10 bits. */
+    /** A swapchain's colour space, and whether it needs 10 bits. */
     data class VideoFormat(val colorSpace: Int, val deep: Boolean)
+
+    private val srgb8 = VideoFormat(KHRSurface.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, false)
 
     /**
      * Pass-through when the host describes the surface itself, sRGB otherwise.
-     * Only this surface ever changes; the window stays sRGB.
+     * Only the video's surface ever changes; the window stays sRGB.
      */
-    @Volatile var videoFormat = VideoFormat(KHRSurface.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, false)
+    @Volatile var videoFormat = srgb8
 
-    /** A Vulkan surface on the video's wl_surface, presented from [presentVideo]. */
-    fun attachVideoSurface(wlDisplay: Long, wlSurface: Long) {
-        stackPush().use { s ->
-            val ci = org.lwjgl.vulkan.VkWaylandSurfaceCreateInfoKHR.calloc(s)
-                .sType(org.lwjgl.vulkan.KHRWaylandSurface.VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR)
-                .display(wlDisplay)
-                .surface(wlSurface)
-            val pl = s.mallocLong(1)
-            check(
-                org.lwjgl.vulkan.KHRWaylandSurface.vkCreateWaylandSurfaceKHR(instance, ci, null, pl),
-                "vkCreateWaylandSurfaceKHR(video)",
-            )
-            vsSurface = pl.get(0)
-            val supported = s.mallocInt(1)
-            KHRSurface.vkGetPhysicalDeviceSurfaceSupportKHR(physicalDevice, queueFamily, vsSurface, supported)
-            check(supported.get(0) == VK_TRUE) { "queue family cannot present to the video surface" }
+    /**
+     * A swapchain on one of the window's subsurfaces, filled by a blit and
+     * sized to what it shows. FIFO: only its own content paces it.
+     */
+    private inner class SurfaceChain(private val tag: String, wlDisplay: Long, wlSurface: Long, private val alpha: Int) {
+        private var vkSurface = VK_NULL_HANDLE
+        private var swapchain = VK_NULL_HANDLE
+        private var images = LongArray(0)
+        private var renderFinished = LongArray(0)
+        private var imageAvailable = VK_NULL_HANDLE
+        private var fence = VK_NULL_HANDLE
+        private var cmd: VkCommandBuffer? = null
+        private var submitted = false
+        private var width = 0
+        private var height = 0
+        private var built: VideoFormat? = null
+        val offeredColorSpaces: Set<Int>
 
-            val fc = s.mallocInt(1)
-            KHRSurface.vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, vsSurface, fc, null)
-            val formats = VkSurfaceFormatKHR.calloc(fc.get(0), s)
-            KHRSurface.vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, vsSurface, fc, formats)
-            videoOfferedColorSpaces = (0 until fc.get(0)).map { formats.get(it).colorSpace() }.toSet()
+        init {
+            stackPush().use { s ->
+                val ci = org.lwjgl.vulkan.VkWaylandSurfaceCreateInfoKHR.calloc(s)
+                    .sType(org.lwjgl.vulkan.KHRWaylandSurface.VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR)
+                    .display(wlDisplay)
+                    .surface(wlSurface)
+                val pl = s.mallocLong(1)
+                check(
+                    org.lwjgl.vulkan.KHRWaylandSurface.vkCreateWaylandSurfaceKHR(instance, ci, null, pl),
+                    "vkCreateWaylandSurfaceKHR($tag)",
+                )
+                vkSurface = pl.get(0)
+                val supported = s.mallocInt(1)
+                KHRSurface.vkGetPhysicalDeviceSurfaceSupportKHR(physicalDevice, queueFamily, vkSurface, supported)
+                check(supported.get(0) == VK_TRUE) { "queue family cannot present to the $tag surface" }
 
-            val cbi = VkCommandBufferAllocateInfo.calloc(s)
-                .sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO)
-                .commandPool(cmdPool)
-                .level(VK_COMMAND_BUFFER_LEVEL_PRIMARY)
-                .commandBufferCount(1)
-            val pb = s.mallocPointer(1)
-            check(vkAllocateCommandBuffers(device, cbi, pb), "vkAllocateCommandBuffers(video)")
-            vsCmd = VkCommandBuffer(pb.get(0), device)
-            val sci = VkSemaphoreCreateInfo.calloc(s).sType(VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO)
-            check(vkCreateSemaphore(device, sci, null, pl), "vkCreateSemaphore(video acquire)")
-            vsImageAvailable = pl.get(0)
-            val fci = VkFenceCreateInfo.calloc(s).sType(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO)
-            check(vkCreateFence(device, fci, null, pl), "vkCreateFence(video)")
-            vsFence = pl.get(0)
-            println("vk-video-surface: attached, offers ${videoOfferedColorSpaces.sorted()}")
+                val fc = s.mallocInt(1)
+                KHRSurface.vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, vkSurface, fc, null)
+                val formats = VkSurfaceFormatKHR.calloc(fc.get(0), s)
+                KHRSurface.vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, vkSurface, fc, formats)
+                offeredColorSpaces = (0 until fc.get(0)).map { formats.get(it).colorSpace() }.toSet()
+
+                val cbi = VkCommandBufferAllocateInfo.calloc(s)
+                    .sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO)
+                    .commandPool(cmdPool)
+                    .level(VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+                    .commandBufferCount(1)
+                val pb = s.mallocPointer(1)
+                check(vkAllocateCommandBuffers(device, cbi, pb), "vkAllocateCommandBuffers($tag)")
+                cmd = VkCommandBuffer(pb.get(0), device)
+                val sci = VkSemaphoreCreateInfo.calloc(s).sType(VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO)
+                check(vkCreateSemaphore(device, sci, null, pl), "vkCreateSemaphore($tag acquire)")
+                imageAvailable = pl.get(0)
+                val fci = VkFenceCreateInfo.calloc(s).sType(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO)
+                check(vkCreateFence(device, fci, null, pl), "vkCreateFence($tag)")
+                fence = pl.get(0)
+                println("vk-$tag-surface: attached, offers ${offeredColorSpaces.sorted()}")
+            }
+        }
+
+        private fun build(w0: Int, h0: Int, want: VideoFormat) {
+            stackPush().use { s ->
+                val fc = s.mallocInt(1)
+                KHRSurface.vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, vkSurface, fc, null)
+                val formats = VkSurfaceFormatKHR.calloc(fc.get(0), s)
+                KHRSurface.vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, vkSurface, fc, formats)
+                var chosen: VkSurfaceFormatKHR? = null
+                for (i in 0 until fc.get(0)) {
+                    val f = formats.get(i)
+                    if (f.colorSpace() != want.colorSpace) continue
+                    // UNORM, never _SRGB: the frame is already encoded, and an
+                    // _SRGB format would encode it a second time in the blit.
+                    val depth = formatDepth(f.format())
+                    if (want.deep) {
+                        if (depth != 10) continue
+                    } else if (f.format() != VK_FORMAT_B8G8R8A8_UNORM && f.format() != VK_FORMAT_R8G8B8A8_UNORM) {
+                        continue
+                    }
+                    chosen = f
+                    break
+                }
+                val format = chosen ?: formats.get(0)
+
+                val caps = VkSurfaceCapabilitiesKHR.calloc(s)
+                check(
+                    KHRSurface.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, vkSurface, caps),
+                    "vkGetPhysicalDeviceSurfaceCapabilitiesKHR($tag)",
+                )
+                val w = if (caps.currentExtent().width() != -1) caps.currentExtent().width() else w0
+                val h = if (caps.currentExtent().height() != -1) caps.currentExtent().height() else h0
+                val count = maxOf(caps.minImageCount(), 3).let {
+                    if (caps.maxImageCount() > 0) minOf(it, caps.maxImageCount()) else it
+                }
+                val compositeAlpha = if (caps.supportedCompositeAlpha() and alpha != 0) {
+                    alpha
+                } else {
+                    System.err.println("vk-$tag-surface: composite alpha $alpha unsupported")
+                    KHRSurface.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
+                }
+                val old = swapchain
+                val ci = VkSwapchainCreateInfoKHR.calloc(s)
+                    .sType(KHRSwapchain.VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR)
+                    .surface(vkSurface)
+                    .minImageCount(count)
+                    .imageFormat(format.format())
+                    .imageColorSpace(format.colorSpace())
+                    .imageArrayLayers(1)
+                    .imageUsage(VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+                    .imageSharingMode(VK_SHARING_MODE_EXCLUSIVE)
+                    .preTransform(caps.currentTransform())
+                    .compositeAlpha(compositeAlpha)
+                    .presentMode(KHRSurface.VK_PRESENT_MODE_FIFO_KHR)
+                    .clipped(true)
+                    .oldSwapchain(old)
+                ci.imageExtent().width(w).height(h)
+                val pl = s.mallocLong(1)
+                check(KHRSwapchain.vkCreateSwapchainKHR(device, ci, null, pl), "vkCreateSwapchainKHR($tag)")
+                renderFinished.forEach { vkDestroySemaphore(device, it, null) }
+                if (old != VK_NULL_HANDLE) KHRSwapchain.vkDestroySwapchainKHR(device, old, null)
+                swapchain = pl.get(0)
+
+                val ic = s.mallocInt(1)
+                KHRSwapchain.vkGetSwapchainImagesKHR(device, swapchain, ic, null)
+                val imgs = s.mallocLong(ic.get(0))
+                KHRSwapchain.vkGetSwapchainImagesKHR(device, swapchain, ic, imgs)
+                images = LongArray(ic.get(0)) { imgs.get(it) }
+                val sci = VkSemaphoreCreateInfo.calloc(s).sType(VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO)
+                renderFinished = LongArray(images.size) {
+                    check(vkCreateSemaphore(device, sci, null, pl), "vkCreateSemaphore($tag done)")
+                    pl.get(0)
+                }
+                width = w
+                height = h
+                built = want
+                println(
+                    "vk-$tag-surface: swapchain ${w}x$h format=${format.format()} " +
+                        "colorSpace=${format.colorSpace()} images=${images.size}",
+                )
+            }
+        }
+
+        /**
+         * Blit [image] (in [srcLayout]) onto the surface and present it, or
+         * clear it to transparent when there is no image and [clear] is set.
+         * With neither, only the semaphores are settled. [waitSemaphore] and
+         * [signalSemaphore] are consumed whatever happens. [acquireSource]
+         * marks an image another driver owns, borrowed for the blit only.
+         */
+        fun present(
+            image: Long,
+            srcW: Int,
+            srcH: Int,
+            want: VideoFormat,
+            srcLayout: Int,
+            acquireSource: Boolean = false,
+            clear: Boolean = false,
+            waitSemaphore: Long = VK_NULL_HANDLE,
+            signalSemaphore: Long = VK_NULL_HANDLE,
+        ) {
+            val cb = cmd ?: return
+            withQueue { stackPush().use { s ->
+                if (submitted) vkWaitForFences(device, fence, true, Long.MAX_VALUE)
+                val pi = s.mallocInt(1)
+                val draws = image != VK_NULL_HANDLE && srcW > 0 && srcH > 0
+                var haveImage = false
+                if (draws || (clear && swapchain != VK_NULL_HANDLE)) {
+                    if (draws && (swapchain == VK_NULL_HANDLE || srcW != width || srcH != height || want != built)) {
+                        build(srcW, srcH, want)
+                    }
+                    var acquired = KHRSwapchain.vkAcquireNextImageKHR(
+                        device, swapchain, Long.MAX_VALUE, imageAvailable, VK_NULL_HANDLE, pi,
+                    )
+                    if (acquired == KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR) {
+                        build(width, height, built ?: want)
+                        acquired = KHRSwapchain.vkAcquireNextImageKHR(
+                            device, swapchain, Long.MAX_VALUE, imageAvailable, VK_NULL_HANDLE, pi,
+                        )
+                    }
+                    haveImage = acquired == VK_SUCCESS || acquired == KHRSwapchain.VK_SUBOPTIMAL_KHR
+                }
+                vkResetFences(device, fence)
+                val idx = pi.get(0)
+
+                vkResetCommandBuffer(cb, 0)
+                val bi = VkCommandBufferBeginInfo.calloc(s)
+                    .sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)
+                    .flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)
+                check(vkBeginCommandBuffer(cb, bi), "vkBeginCommandBuffer($tag)")
+                if (haveImage) {
+                    val target = images[idx]
+                    barrier(cb, s, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT)
+                    if (draws) {
+                        if (acquireSource) {
+                            // Another driver wrote it: take it over from the
+                            // foreign queue family, contents kept.
+                            barrier(cb, s, image, VK_IMAGE_LAYOUT_GENERAL, srcLayout,
+                                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0,
+                                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                                EXTQueueFamilyForeign.VK_QUEUE_FAMILY_FOREIGN_EXT, queueFamily)
+                        }
+                        val blit = VkImageBlit.calloc(1, s)
+                        blit.get(0).apply {
+                            srcSubresource { it.aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1) }
+                            dstSubresource { it.aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1) }
+                            srcOffsets(0).set(0, 0, 0)
+                            srcOffsets(1).set(srcW, srcH, 1)
+                            dstOffsets(0).set(0, 0, 0)
+                            dstOffsets(1).set(width, height, 1)
+                        }
+                        vkCmdBlitImage(
+                            cb, image, srcLayout,
+                            target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, blit, VK_FILTER_LINEAR,
+                        )
+                        if (acquireSource) {
+                            barrier(cb, s, image, srcLayout, VK_IMAGE_LAYOUT_GENERAL,
+                                VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
+                                queueFamily, EXTQueueFamilyForeign.VK_QUEUE_FAMILY_FOREIGN_EXT)
+                        }
+                    } else {
+                        val c = org.lwjgl.vulkan.VkClearColorValue.calloc(s)
+                            .float32(0, 0f).float32(1, 0f).float32(2, 0f).float32(3, 0f)
+                        vkCmdClearColorImage(cb, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, c, colorRange(s))
+                    }
+                    barrier(cb, s, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, KHRSwapchain.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0)
+                }
+                check(vkEndCommandBuffer(cb), "vkEndCommandBuffer($tag)")
+
+                val waits = listOfNotNull(
+                    imageAvailable.takeIf { haveImage },
+                    waitSemaphore.takeIf { it != VK_NULL_HANDLE },
+                )
+                val signals = listOfNotNull(
+                    renderFinished.getOrNull(idx)?.takeIf { haveImage },
+                    signalSemaphore.takeIf { it != VK_NULL_HANDLE },
+                )
+                val si = VkSubmitInfo.calloc(s)
+                    .sType(VK_STRUCTURE_TYPE_SUBMIT_INFO)
+                    .waitSemaphoreCount(waits.size)
+                    .pWaitSemaphores(if (waits.isEmpty()) null else s.longs(*waits.toLongArray()))
+                    .pWaitDstStageMask(
+                        if (waits.isEmpty()) null else s.ints(*IntArray(waits.size) { VK_PIPELINE_STAGE_TRANSFER_BIT }),
+                    )
+                    .pCommandBuffers(s.pointers(cb))
+                    .pSignalSemaphores(if (signals.isEmpty()) null else s.longs(*signals.toLongArray()))
+                check(vkQueueSubmit(queue, si, fence), "vkQueueSubmit($tag)")
+                submitted = true
+
+                if (haveImage) {
+                    val present = VkPresentInfoKHR.calloc(s)
+                        .sType(KHRSwapchain.VK_STRUCTURE_TYPE_PRESENT_INFO_KHR)
+                        .pWaitSemaphores(s.longs(renderFinished[idx]))
+                        .swapchainCount(1)
+                        .pSwapchains(s.longs(swapchain))
+                        .pImageIndices(s.ints(idx))
+                    val r = KHRSwapchain.vkQueuePresentKHR(queue, present)
+                    if (r == KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR) width = -1
+                }
+            } }
+        }
+
+        fun destroy() {
+            if (submitted) vkWaitForFences(device, fence, true, Long.MAX_VALUE)
+            renderFinished.forEach { vkDestroySemaphore(device, it, null) }
+            renderFinished = LongArray(0)
+            if (swapchain != VK_NULL_HANDLE) KHRSwapchain.vkDestroySwapchainKHR(device, swapchain, null)
+            swapchain = VK_NULL_HANDLE
+            if (imageAvailable != VK_NULL_HANDLE) vkDestroySemaphore(device, imageAvailable, null)
+            if (fence != VK_NULL_HANDLE) vkDestroyFence(device, fence, null)
+            if (vkSurface != VK_NULL_HANDLE) KHRSurface.vkDestroySurfaceKHR(instance, vkSurface, null)
+            vkSurface = VK_NULL_HANDLE
         }
     }
 
-    /** Sized to the frame, in the wanted colour space; FIFO, since only video paces it. */
-    private fun buildVideoSwapchain(width: Int, height: Int) {
-        stackPush().use { s ->
-            val fc = s.mallocInt(1)
-            KHRSurface.vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, vsSurface, fc, null)
-            val formats = VkSurfaceFormatKHR.calloc(fc.get(0), s)
-            KHRSurface.vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, vsSurface, fc, formats)
-            val want = videoFormat
-            var chosen: VkSurfaceFormatKHR? = null
-            for (i in 0 until fc.get(0)) {
-                val f = formats.get(i)
-                if (f.colorSpace() != want.colorSpace) continue
-                // UNORM, never _SRGB: the frame is already encoded, and an
-                // _SRGB format would encode it a second time in the blit.
-                val depth = formatDepth(f.format())
-                if (want.deep) {
-                    if (depth != 10) continue
-                } else if (f.format() != VK_FORMAT_B8G8R8A8_UNORM && f.format() != VK_FORMAT_R8G8B8A8_UNORM) {
-                    continue
-                }
-                chosen = f
-                break
-            }
-            val format = chosen ?: formats.get(0)
+    private fun colorRange(s: org.lwjgl.system.MemoryStack) =
+        org.lwjgl.vulkan.VkImageSubresourceRange.calloc(s)
+            .aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).baseMipLevel(0).levelCount(1).baseArrayLayer(0).layerCount(1)
 
-            val caps = VkSurfaceCapabilitiesKHR.calloc(s)
-            check(
-                KHRSurface.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, vsSurface, caps),
-                "vkGetPhysicalDeviceSurfaceCapabilitiesKHR(video)",
-            )
-            val w = if (caps.currentExtent().width() != -1) caps.currentExtent().width() else width
-            val h = if (caps.currentExtent().height() != -1) caps.currentExtent().height() else height
-            val images = maxOf(caps.minImageCount(), 3).let {
-                if (caps.maxImageCount() > 0) minOf(it, caps.maxImageCount()) else it
-            }
-            val old = vsSwapchain
-            val ci = VkSwapchainCreateInfoKHR.calloc(s)
-                .sType(KHRSwapchain.VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR)
-                .surface(vsSurface)
-                .minImageCount(images)
-                .imageFormat(format.format())
-                .imageColorSpace(format.colorSpace())
-                .imageArrayLayers(1)
-                .imageUsage(VK_IMAGE_USAGE_TRANSFER_DST_BIT)
-                .imageSharingMode(VK_SHARING_MODE_EXCLUSIVE)
-                .preTransform(caps.currentTransform())
-                .compositeAlpha(KHRSurface.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)
-                .presentMode(KHRSurface.VK_PRESENT_MODE_FIFO_KHR)
-                .clipped(true)
-                .oldSwapchain(old)
-            ci.imageExtent().width(w).height(h)
-            val pl = s.mallocLong(1)
-            check(KHRSwapchain.vkCreateSwapchainKHR(device, ci, null, pl), "vkCreateSwapchainKHR(video)")
-            vsRenderFinished.forEach { vkDestroySemaphore(device, it, null) }
-            if (old != VK_NULL_HANDLE) KHRSwapchain.vkDestroySwapchainKHR(device, old, null)
-            vsSwapchain = pl.get(0)
+    private fun barrier(
+        cb: VkCommandBuffer,
+        s: org.lwjgl.system.MemoryStack,
+        image: Long,
+        oldLayout: Int,
+        newLayout: Int,
+        srcStage: Int,
+        srcAccess: Int,
+        dstStage: Int,
+        dstAccess: Int,
+        srcFamily: Int = VK_QUEUE_FAMILY_IGNORED,
+        dstFamily: Int = VK_QUEUE_FAMILY_IGNORED,
+    ) {
+        val b = VkImageMemoryBarrier.calloc(1, s)
+        b.get(0).sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER)
+            .oldLayout(oldLayout)
+            .newLayout(newLayout)
+            .srcQueueFamilyIndex(srcFamily)
+            .dstQueueFamilyIndex(dstFamily)
+            .image(image).srcAccessMask(srcAccess).dstAccessMask(dstAccess)
+            .subresourceRange(colorRange(s))
+        vkCmdPipelineBarrier(cb, srcStage, dstStage, 0, null, null, b)
+    }
 
-            val ic = s.mallocInt(1)
-            KHRSwapchain.vkGetSwapchainImagesKHR(device, vsSwapchain, ic, null)
-            val imgs = s.mallocLong(ic.get(0))
-            KHRSwapchain.vkGetSwapchainImagesKHR(device, vsSwapchain, ic, imgs)
-            vsImages = LongArray(ic.get(0)) { imgs.get(it) }
-            val sci = VkSemaphoreCreateInfo.calloc(s).sType(VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO)
-            vsRenderFinished = LongArray(vsImages.size) {
-                check(vkCreateSemaphore(device, sci, null, pl), "vkCreateSemaphore(video done)")
-                pl.get(0)
-            }
-            vsWidth = w
-            vsHeight = h
-            vsBuiltFormat = want
-            println(
-                "vk-video-surface: swapchain ${w}x$h format=${format.format()} " +
-                    "colorSpace=${format.colorSpace()} images=${vsImages.size}",
-            )
-        }
+    private var videoChain: SurfaceChain? = null
+    private var chromeChain: SurfaceChain? = null
+
+    /** Colour spaces the video surface can be presented in. */
+    val videoOfferedColorSpaces: Set<Int> get() = videoChain?.offeredColorSpaces ?: emptySet()
+
+    /** A Vulkan surface on the video's wl_surface, presented from [presentVideo]. */
+    fun attachVideoSurface(wlDisplay: Long, wlSurface: Long) {
+        videoChain = SurfaceChain("video", wlDisplay, wlSurface, KHRSurface.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)
+    }
+
+    /** A Vulkan surface on the chrome's wl_surface; WebKit's output is premultiplied. */
+    fun attachChromeSurface(wlDisplay: Long, wlSurface: Long) {
+        chromeChain = SurfaceChain("chrome", wlDisplay, wlSurface, KHRSurface.VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR)
     }
 
     /**
      * Copy mpv's frame onto the video surface and present it.
      *
-     * Takes over the handoff the window's flush used to carry: [waitSemaphore]
-     * is mpv's render-done for a fresh frame and must be waited exactly once,
-     * [signalSemaphore] releases the buffer it replaces back to mpv. Both are
-     * consumed even when nothing can be presented, or mpv starves.
+     * [waitSemaphore] is mpv's render-done for a fresh frame and must be waited
+     * exactly once, [signalSemaphore] releases the buffer it replaces back to
+     * mpv. Both are consumed even when nothing can be presented, or mpv starves.
      */
-    fun presentVideo(
-        image: Long,
-        width: Int,
-        height: Int,
-        waitSemaphore: Long,
-        signalSemaphore: Long,
-    ) {
-        val cb = vsCmd ?: return
+    fun presentVideo(image: Long, width: Int, height: Int, waitSemaphore: Long, signalSemaphore: Long) {
+        val chain = videoChain
+        if (chain == null) {
+            settleSemaphores(waitSemaphore, signalSemaphore)
+            return
+        }
+        chain.present(
+            image, width, height, videoFormat, VK_IMAGE_LAYOUT_GENERAL,
+            waitSemaphore = waitSemaphore, signalSemaphore = signalSemaphore,
+        )
+    }
+
+    /** Show [b] on the chrome's surface, or nothing when it is null. */
+    fun presentChrome(b: ChromeBuffer?) {
+        val chain = chromeChain ?: return
+        if (b == null) {
+            chain.present(VK_NULL_HANDLE, 0, 0, srgb8, VK_IMAGE_LAYOUT_UNDEFINED, clear = true)
+        } else {
+            chain.present(
+                b.vkImage, b.width, b.height, srgb8, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, acquireSource = true,
+            )
+        }
+    }
+
+    /** Wait and signal mpv's semaphores with nothing to show. */
+    private fun settleSemaphores(wait: Long, signal: Long) {
+        if (wait == VK_NULL_HANDLE && signal == VK_NULL_HANDLE) return
         withQueue { stackPush().use { s ->
-            if (vsSubmitted) vkWaitForFences(device, vsFence, true, Long.MAX_VALUE)
-            val pi = s.mallocInt(1)
-            // No image means the call is only here to settle mpv's semaphores.
-            var haveImage = false
-            if (image != VK_NULL_HANDLE && width > 0 && height > 0) {
-                if (vsSwapchain == VK_NULL_HANDLE || width != vsWidth || height != vsHeight ||
-                    videoFormat != vsBuiltFormat
-                ) {
-                    buildVideoSwapchain(width, height)
-                }
-                var acquired = KHRSwapchain.vkAcquireNextImageKHR(
-                    device, vsSwapchain, Long.MAX_VALUE, vsImageAvailable, VK_NULL_HANDLE, pi,
-                )
-                if (acquired == KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR) {
-                    buildVideoSwapchain(width, height)
-                    acquired = KHRSwapchain.vkAcquireNextImageKHR(
-                        device, vsSwapchain, Long.MAX_VALUE, vsImageAvailable, VK_NULL_HANDLE, pi,
-                    )
-                }
-                haveImage = acquired == VK_SUCCESS || acquired == KHRSwapchain.VK_SUBOPTIMAL_KHR
-            }
-            vkResetFences(device, vsFence)
-            val idx = pi.get(0)
-
-            vkResetCommandBuffer(cb, 0)
-            val bi = VkCommandBufferBeginInfo.calloc(s)
-                .sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)
-                .flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)
-            check(vkBeginCommandBuffer(cb, bi), "vkBeginCommandBuffer(video)")
-            if (haveImage) {
-                val target = vsImages[idx]
-                val range = { r: org.lwjgl.vulkan.VkImageSubresourceRange ->
-                    r.aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).baseMipLevel(0)
-                        .levelCount(1).baseArrayLayer(0).layerCount(1)
-                }
-                val toDst = VkImageMemoryBarrier.calloc(1, s)
-                toDst.get(0).sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER)
-                    .oldLayout(VK_IMAGE_LAYOUT_UNDEFINED)
-                    .newLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
-                    .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
-                    .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
-                    .image(target).srcAccessMask(0).dstAccessMask(VK_ACCESS_TRANSFER_WRITE_BIT)
-                    .subresourceRange { range(it) }
-                vkCmdPipelineBarrier(
-                    cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    0, null, null, toDst,
-                )
-                val blit = VkImageBlit.calloc(1, s)
-                blit.get(0).apply {
-                    srcSubresource { it.aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1) }
-                    dstSubresource { it.aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1) }
-                    srcOffsets(0).set(0, 0, 0)
-                    srcOffsets(1).set(width, height, 1)
-                    dstOffsets(0).set(0, 0, 0)
-                    dstOffsets(1).set(vsWidth, vsHeight, 1)
-                }
-                vkCmdBlitImage(
-                    cb, image, VK_IMAGE_LAYOUT_GENERAL,
-                    target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, blit, VK_FILTER_LINEAR,
-                )
-                val toPresent = VkImageMemoryBarrier.calloc(1, s)
-                toPresent.get(0).sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER)
-                    .oldLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
-                    .newLayout(KHRSwapchain.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)
-                    .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
-                    .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
-                    .image(target).srcAccessMask(VK_ACCESS_TRANSFER_WRITE_BIT).dstAccessMask(0)
-                    .subresourceRange { range(it) }
-                vkCmdPipelineBarrier(
-                    cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                    0, null, null, toPresent,
-                )
-            }
-            check(vkEndCommandBuffer(cb), "vkEndCommandBuffer(video)")
-
-            val waits = listOfNotNull(
-                vsImageAvailable.takeIf { haveImage },
-                waitSemaphore.takeIf { it != VK_NULL_HANDLE },
-            )
-            val signals = listOfNotNull(
-                vsRenderFinished.getOrNull(idx)?.takeIf { haveImage },
-                signalSemaphore.takeIf { it != VK_NULL_HANDLE },
-            )
             val si = VkSubmitInfo.calloc(s)
                 .sType(VK_STRUCTURE_TYPE_SUBMIT_INFO)
-                .waitSemaphoreCount(waits.size)
-                .pWaitSemaphores(if (waits.isEmpty()) null else s.longs(*waits.toLongArray()))
-                .pWaitDstStageMask(
-                    if (waits.isEmpty()) null else s.ints(*IntArray(waits.size) { VK_PIPELINE_STAGE_TRANSFER_BIT }),
-                )
-                .pCommandBuffers(s.pointers(cb))
-                .pSignalSemaphores(if (signals.isEmpty()) null else s.longs(*signals.toLongArray()))
-            check(vkQueueSubmit(queue, si, vsFence), "vkQueueSubmit(video)")
-            vsSubmitted = true
-
-            if (haveImage) {
-                val present = VkPresentInfoKHR.calloc(s)
-                    .sType(KHRSwapchain.VK_STRUCTURE_TYPE_PRESENT_INFO_KHR)
-                    .pWaitSemaphores(s.longs(vsRenderFinished[idx]))
-                    .swapchainCount(1)
-                    .pSwapchains(s.longs(vsSwapchain))
-                    .pImageIndices(s.ints(idx))
-                val r = KHRSwapchain.vkQueuePresentKHR(queue, present)
-                if (r == KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR) vsWidth = -1
-            }
+                .waitSemaphoreCount(if (wait != VK_NULL_HANDLE) 1 else 0)
+                .pWaitSemaphores(if (wait != VK_NULL_HANDLE) s.longs(wait) else null)
+                .pWaitDstStageMask(if (wait != VK_NULL_HANDLE) s.ints(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) else null)
+                .pSignalSemaphores(if (signal != VK_NULL_HANDLE) s.longs(signal) else null)
+            check(vkQueueSubmit(queue, si, VK_NULL_HANDLE), "vkQueueSubmit(settle)")
         } }
     }
 
-    private fun destroyVideoSurface() {
-        if (vsSubmitted) vkWaitForFences(device, vsFence, true, Long.MAX_VALUE)
-        vsRenderFinished.forEach { vkDestroySemaphore(device, it, null) }
-        vsRenderFinished = LongArray(0)
-        if (vsSwapchain != VK_NULL_HANDLE) KHRSwapchain.vkDestroySwapchainKHR(device, vsSwapchain, null)
-        vsSwapchain = VK_NULL_HANDLE
-        if (vsImageAvailable != VK_NULL_HANDLE) vkDestroySemaphore(device, vsImageAvailable, null)
-        if (vsFence != VK_NULL_HANDLE) vkDestroyFence(device, vsFence, null)
-        if (vsSurface != VK_NULL_HANDLE) KHRSurface.vkDestroySurfaceKHR(instance, vsSurface, null)
-        vsSurface = VK_NULL_HANDLE
-    }
-
-    /** Blit what Skia drew into a swapchain image and present it. */
-    fun presentGraphite() {
-        if (gTargetImage == VK_NULL_HANDLE) return
+    /**
+     * Present the window: a copy of the newest scene buffer, or black before
+     * there is one.
+     *
+     * The buffer is in COLOR_ATTACHMENT_OPTIMAL, where Skia leaves a render
+     * target, and goes back there after the copy so Skia's own record of its
+     * layout stays true. Its render was waited on before it was published, and
+     * the trailing barrier orders the copy before the scene's next render into
+     * it.
+     */
+    fun presentWindow(ui: UiBuffer?) {
         frameCounter++
         drainRetiredChrome()
-        // Skia's drawing runs first and on the same queue, so submission order
-        // alone orders the blit after it. The lock is against mpv's render
-        // thread, which submits to this same queue.
-        withCmd { withQueue { stackPush().use { s ->
+        val (ww, wh) = windowSize()
+        if (ww > 0 && wh > 0 && (ww != swapWidth || wh != swapHeight)) {
+            rebuild()
+            return
+        }
+        withQueue { stackPush().use { s ->
             if (everSubmitted) vkWaitForFences(device, submitFence, true, Long.MAX_VALUE)
             val pi = s.mallocInt(1)
             val acquired = KHRSwapchain.vkAcquireNextImageKHR(
@@ -1705,7 +1358,7 @@ class VkPresenter(private val window: Long) {
             if (acquired == KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR ||
                 acquired == KHRSwapchain.VK_SUBOPTIMAL_KHR
             ) {
-                rebuild(); destroyGraphiteTarget(); createGraphiteTarget(swapWidth, swapHeight)
+                rebuild()
                 return
             }
             check(acquired, "vkAcquireNextImageKHR")
@@ -1719,57 +1372,42 @@ class VkPresenter(private val window: Long) {
                 .sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)
                 .flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)
             check(vkBeginCommandBuffer(cb, bi), "vkBeginCommandBuffer")
-
-            val toDst = VkImageMemoryBarrier.calloc(1, s)
-            toDst.get(0).sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER)
-                .oldLayout(VK_IMAGE_LAYOUT_UNDEFINED)
-                .newLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
-                .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
-                .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
-                .image(image).srcAccessMask(0).dstAccessMask(VK_ACCESS_TRANSFER_WRITE_BIT)
-                .subresourceRange {
-                    it.aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).baseMipLevel(0)
-                        .levelCount(1).baseArrayLayer(0).layerCount(1)
-                }
-            vkCmdPipelineBarrier(
-                cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                0, null, null, toDst,
-            )
-
-            // Both are top-left origin here, so no flip.
-            val blit = VkImageBlit.calloc(1, s)
-            blit.get(0).apply {
-                srcSubresource {
-                    it.aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1)
-                }
-                dstSubresource {
-                    it.aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1)
-                }
-                srcOffsets(0).set(0, 0, 0)
-                srcOffsets(1).set(swapWidth, swapHeight, 1)
-                dstOffsets(0).set(0, 0, 0)
-                dstOffsets(1).set(swapWidth, swapHeight, 1)
+            barrier(cb, s, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT)
+            val usable = ui != null && ui.format == swapFormat
+            if (!usable || ui.width != swapWidth || ui.height != swapHeight) {
+                // Black before the first scene, and around a stale one while
+                // the scene catches up with a resize.
+                val c = org.lwjgl.vulkan.VkClearColorValue.calloc(s)
+                    .float32(0, 0f).float32(1, 0f).float32(2, 0f).float32(3, 1f)
+                vkCmdClearColorImage(cb, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, c, colorRange(s))
+                barrier(cb, s, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT)
             }
-            vkCmdBlitImage(
-                cb, gTargetImage, VK_IMAGE_LAYOUT_GENERAL,
-                image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, blit, VK_FILTER_NEAREST,
-            )
-
-            val toPresent = VkImageMemoryBarrier.calloc(1, s)
-            toPresent.get(0).sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER)
-                .oldLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
-                .newLayout(KHRSwapchain.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)
-                .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
-                .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
-                .image(image).srcAccessMask(VK_ACCESS_TRANSFER_WRITE_BIT).dstAccessMask(0)
-                .subresourceRange {
-                    it.aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).baseMipLevel(0)
-                        .levelCount(1).baseArrayLayer(0).layerCount(1)
-                }
-            vkCmdPipelineBarrier(
-                cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                0, null, null, toPresent,
-            )
+            if (usable) {
+                barrier(cb, s, ui.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT)
+                val region = org.lwjgl.vulkan.VkImageCopy.calloc(1, s)
+                region.get(0).srcSubresource()
+                    .aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1)
+                region.get(0).dstSubresource()
+                    .aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1)
+                region.get(0).extent().set(minOf(ui.width, swapWidth), minOf(ui.height, swapHeight), 1)
+                vkCmdCopyImage(
+                    cb, ui.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, region,
+                )
+                barrier(cb, s, ui.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_ACCESS_COLOR_ATTACHMENT_READ_BIT or VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT)
+            }
+            barrier(cb, s, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, KHRSwapchain.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0)
             check(vkEndCommandBuffer(cb), "vkEndCommandBuffer")
 
             val si = VkSubmitInfo.calloc(s)
@@ -1790,11 +1428,11 @@ class VkPresenter(private val window: Long) {
                 .pImageIndices(s.ints(idx))
             val r = KHRSwapchain.vkQueuePresentKHR(queue, present)
             if (r == KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR || r == KHRSwapchain.VK_SUBOPTIMAL_KHR) {
-                rebuild(); destroyGraphiteTarget(); createGraphiteTarget(swapWidth, swapHeight)
+                rebuild()
             } else {
                 check(r, "vkQueuePresentKHR")
             }
-        } } }
+        } }
     }
 
     /**
@@ -1841,65 +1479,15 @@ class VkPresenter(private val window: Long) {
         generation++
     }
 
-    /**
-     * Close a Skia peer without letting it take the process down.
-     *
-     * Only for teardown. Managed.close() on an already-freed peer segfaults
-     * inside _nInvokeFinalizer, and on the way out that turns a clean exit into
-     * a crash dump and an "application is not responding" dialog. Ordering is
-     * still the real fix; this is the seatbelt.
-     */
-    private fun closeQuietly(m: org.jetbrains.skia.impl.Managed?) {
-        if (m == null || m.isClosed) return
-        runCatching { m.close() }.onFailure { it.printStackTrace() }
-    }
-
     fun destroy() {
         vkDeviceWaitIdle(device)
-        runCatching { destroyVideoSurface() }
-        // Skia first. The Graphite context owns images, semaphores and device
-        // memory here, and destroying the device out from under it faults in
-        // the driver on the way out -- it surfaced as a SIGSEGV in
-        // vkDestroySemaphore, which reads like a Vulkan bug and is not one.
-        // Guarded: a fault while shutting down should not become a crash the
-        // user sees instead of the window closing.
-        runCatching {
-            // Strict order, and it is not the runtime one -- destroying a
-            // VkImage Skia still references faults in vkDestroyImage, and
-            // closing an image after its context faults in _nInvokeFinalizer.
-            // So: Skia surfaces, then the context that owns everything else,
-            // and only then the Vulkan memory underneath.
-            retiredChrome.clear()
-            retiredChromeBuffers.clear()
-            wrappedSemaphores.clear()
-            closeQuietly(gSurface)
-            gSurface = null
-            closeQuietly(uiSurface)
-            uiSurface = null
-            uiImages.clear()
-            uiLayerVersion = 0L
-            closeQuietly(recorder)
-            recorder = null
-            closeQuietly(graphiteContext)
-            graphiteContext = null
-
-            vkDeviceWaitIdle(device)
-            if (uiImage != VK_NULL_HANDLE) {
-                vkDestroyImage(device, uiImage, null); uiImage = VK_NULL_HANDLE
-            }
-            if (uiMemory != VK_NULL_HANDLE) {
-                vkFreeMemory(device, uiMemory, null); uiMemory = VK_NULL_HANDLE
-            }
-            if (gTargetImage != VK_NULL_HANDLE) {
-                vkDestroyImage(device, gTargetImage, null); gTargetImage = VK_NULL_HANDLE
-            }
-            if (gTargetMemory != VK_NULL_HANDLE) {
-                vkFreeMemory(device, gTargetMemory, null); gTargetMemory = VK_NULL_HANDLE
-            }
-        }.onFailure { it.printStackTrace() }
+        runCatching { videoChain?.destroy() }
+        runCatching { chromeChain?.destroy() }
+        retiredChromeBuffers.clear()
         vkDeviceWaitIdle(device)
         if (swapchain != VK_NULL_HANDLE) KHRSwapchain.vkDestroySwapchainKHR(device, swapchain, null)
         if (submitFence != VK_NULL_HANDLE) vkDestroyFence(device, submitFence, null)
+        if (uiFence != VK_NULL_HANDLE) vkDestroyFence(device, uiFence, null)
         if (imageAvailable != VK_NULL_HANDLE) vkDestroySemaphore(device, imageAvailable, null)
         for (sem in renderFinished) vkDestroySemaphore(device, sem, null)
         if (cmdPool != VK_NULL_HANDLE) vkDestroyCommandPool(device, cmdPool, null)

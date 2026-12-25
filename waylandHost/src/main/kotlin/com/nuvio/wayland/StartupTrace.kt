@@ -5,7 +5,7 @@ package com.nuvio.wayland
  *
  * Everything about a session start is spread across four threads -- the app
  * commits on the Compose dispatcher, WPE renders on the GLib thread, the layer
- * adopts on the UI thread, the window presents on the EDT -- so "there is
+ * adopts and the window presents on the main thread -- so "there is
  * still a flash" is otherwise unattributable. Each stage marks itself here
  * with a millisecond offset from open(), and every PRESENT reports what it
  * actually put on screen.

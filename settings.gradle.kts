@@ -28,9 +28,6 @@ dependencyResolutionManagement {
                 includeGroupAndSubgroups("com.google")
             }
         }
-        // The locally built Skiko: Graphite drops SkDrawables, so RenderNode --
-        // and therefore every Compose layer -- draws nothing without the patch.
-        mavenLocal { mavenContent { includeGroupAndSubgroups("org.jetbrains.skiko") } }
         mavenCentral()
     }
 }
