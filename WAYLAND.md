@@ -1,0 +1,213 @@
+# Native Wayland mode
+
+Nuvio Desktop on Linux runs through XWayland today: the window is an AWT
+`SwingWindow`, the player is the X11 bridge (`native/linux/player_bridge.cpp`)
+embedding mpv by window id, with the controls page drawn by WebKitGTK and
+copied into mpv. This mode runs the same application natively on Wayland,
+as an option next to it.
+
+Status and progress are tracked at the end of this file.
+
+## Requirements
+
+- Selectable: XWayland stays the default; Wayland is opted into.
+- The same app: `App()`, the same player controller and the same HTML
+  controls page as every other desktop OS. No Wayland-only UI.
+- Merges from upstream without conflicts: new files in their own package,
+  and a handful of clearly marked hook lines in upstream files.
+- For everyone: any compositor with the standard protocols, any Vulkan GPU,
+  mpv configured with the other desktop bridges' options, and the user's own
+  mpv.conf on top, as Linux users expect of an mpv-based player. Nothing
+  tailored to one machine, no debug scaffolding in the product.
+- libmpv with the Vulkan render API of mpv-player/mpv#18952.
+
+## Architecture
+
+```
+ xdg_toplevel (GLFW)      the app: Compose scene, Skia Ganesh on Vulkan
+   ├─ wl_subsurface above  the player controls page (WPE WebKit, dmabuf)
+   └─ wl_subsurface below  the video (mpv render API, Vulkan), HDR-capable
+```
+
+### One Vulkan device, owned by the host
+
+The window exists for the whole run; upstream creates an mpv instance per
+playback and disposes it after. So the host creates the device at startup
+and every mpv imports it (`MPV_RENDER_PARAM_VULKAN_IMPORT_PARAMS`). The
+device is created with `mpv_vulkan_required_features()`, the video decode
+extensions and queues when the GPU has them (for `hwdec=vulkan`), and the
+dmabuf extensions for the controls page. Freeing a render context then never
+touches the device, so playback starts and stops cleanly.
+
+Queues: the host submits on its own queue where the graphics family has
+two; mpv gets the first. Every queue operation of anyone goes through the
+lock callbacks given to mpv, and only queue operations: never a fence wait
+or an image acquire.
+
+### The window and the scene
+
+GLFW (LWJGL) owns the toplevel: xdg-shell, decorations (libdecor), input,
+text input, cursors, clipboard and output scale come with it. The Compose
+scene is driven directly (`CanvasLayersComposeScene`) on the AWT event
+thread, so `Dispatchers.Main` and everything in the app that relies on it
+are unchanged. Skia renders into Vulkan images on the shared device, and the
+window presents the newest one.
+
+The app's desktop code assumes AWT in places: keyboard shortcuts are AWT
+`KeyEventDispatcher`s, foreground tracking watches `KeyboardFocusManager`'s
+active window. The host keeps that working through AWT's public focus API
+(`KeyboardFocusManager.setCurrentKeyboardFocusManager`) instead of changing
+those files: key events reach the registered dispatchers, and the active
+window follows the Wayland window's focus.
+
+### The player
+
+The desktop player is `NativePlayerController` over the `NativePlayerBridge`
+JNI contract, which each desktop OS implements natively. The Wayland mode is
+another implementation of that contract, so the controller, its features and
+the controls page are reused as they are. The bridge's native library is a
+thin JNI shim into Kotlin (`wayland/player`), because the player shares the
+host's Vulkan device, queue locks and surfaces.
+
+- mpv: render API, Vulkan, imported device. The video has its own
+  `wl_subsurface` below the window, so only it ever leaves sRGB: HDR video is
+  described to the compositor with `wp_color_management_v1`, decided as
+  standalone mpv decides it for its window (`target-colorspace-hint`, its
+  mode, and the user's `target-prim`/`target-trc`/`target-peak`, re-decided
+  when a profile changes them).
+- mpv.conf: the user's (`$MPV_HOME`, `$XDG_CONFIG_HOME/mpv`, `~/.mpv`) is
+  loaded over the app's defaults with `mpv_load_config_file`, profiles
+  included. Then the embedding's needs are set again (`vo=libmpv`, input and
+  on-screen controls are the app's, no resume or watch-later of mpv's own),
+  and the playback's own (start, pause, headers, the decoder setting when not
+  the default).
+- Controls: the controls page in WPE WebKit (headless WPEPlatform), whose
+  dmabuf frames are imported into Vulkan and presented on a subsurface above
+  the window. Input over the controls goes to the page.
+
+## Lessons kept from the earlier host
+
+Not its code; these are facts about the platform it established.
+
+- Skia Ganesh wraps a VkImage only with COLOR_ATTACHMENT, TRANSFER_SRC and
+  TRANSFER_DST usage.
+- Render targets mpv writes must be shared (CONCURRENT) with all of its
+  queue families; a GPU-side wait orders one queue only, so the consumer's
+  "done reading" is retired on the CPU before mpv writes again.
+- mpv's render-done signal is a timeline semaphore: a failed render may or
+  may not signal, and a timeline value makes that harmless.
+- Never `vkDeviceWaitIdle` on a shared device; idle your own queue.
+- The instance needs VK_KHR_get_surface_capabilities2 and
+  VK_KHR/EXT_surface_maintenance1 for mpv's swapchain needs, and
+  VK_EXT_swapchain_colorspace for the pass-through video swapchain.
+- `config=no` (libmpv's default) leaves mpv no cache directory, which turns
+  the shader cache off; give it one (here, in the app's cache).
+- An HDR decision must wait for `video-params` to be readable: across a
+  decoder reinit the observed values are ahead of the core.
+- WebKit chooses a dmabuf modifier from what it is offered: offer only the
+  ones Vulkan can import and blit.
+- WebKit's frames need explicit sync: NVIDIA orders no dma-buf access
+  implicitly, so the display asks for it (`use_explicit_sync`) and each blit
+  waits on the frame's rendering fence. Without it the controls flicker.
+- WebKit frees and reallocates its buffers on a resize, and a new buffer can
+  get a freed one's address: an import is reused only for the same dma-buf
+  (inode) and layout, or an old frame stays on screen at its old size. And
+  the host holds a reference on every buffer it was handed until it releases
+  it: releasing one WebKit already freed crashes in wpe_view_buffer_released.
+- One thread waiting on its own Wayland queue must return as soon as queued
+  events are dispatched; polling after that sleeps through the wait with
+  the event in hand (it held every UI frame up to 250 ms).
+- Never render the scene on the present thread.
+- On a cold JVM the first frames of a new screen are slow; the startup
+  splash freezing for ~1.4s is upstream behaviour (measured), not the host.
+
+## Running
+
+    ./gradlew :composeApp:run -Pnuvio.display=wayland -Pnuvio.libmpv=/path/to/libmpv.so.2
+
+`nuvio.display` (or `NUVIO_DISPLAY`) is `x11` (default) or `wayland`; it only
+takes effect inside a Wayland session. libmpv must have the Vulkan render API
+of mpv-player/mpv#18952; point `nuvio.libmpv` (or `NUVIO_LIBMPV`) at one if
+the system's does not. `nuvio.vulkan.device` (or `NUVIO_VULKAN_DEVICE`) picks
+a GPU by name; otherwise a discrete one is preferred.
+
+Runtime: libwayland-client, a Vulkan driver, libmpv with #18952, and for the
+player controls WPE WebKit 2.44+ (`wpewebkit`). Without WPE the player has
+video and no controls. Building the controls needs its development files
+(`pkg-config wpe-webkit-2.0`).
+
+## Files
+
+Everything is new except four hook lines (marked by the `wayland` package
+name in them):
+
+- `composeApp/build.gradle.kts`: applies `wayland.gradle.kts`.
+- `Main.kt`: hands over to `runWaylandApplication()` before `application {}`.
+- `NativePlayerBridge.kt`: loads `libplayer_bridge_wayland.so` in this mode.
+- `PlayerEngine.desktop.kt`: the controller's host view, and the slot in
+  place of `SwingPanel`.
+
+New:
+
+- `composeApp/wayland.gradle.kts`: LWJGL, the two native libraries.
+- `native/linux-wayland/player_bridge.c`: the bridge's JNI entry points,
+  forwarded to `WaylandPlayerBridge`.
+- `native/linux-wayland/wpe_controls.c`: the WPEPlatform display, toplevel and
+  view, and the controls page on WebKit's thread.
+- `wayland/`: the host. `WaylandApplication` (startup, the window's events,
+  teardown), `gpu/` (the device, images, dma-buf import), `window/` (GLFW),
+  `render/` (the window's presenter), `scene/` (the Compose scene),
+  `input/` (keys, the AWT focus stand-in), `wl/` (libwayland: subsurfaces,
+  frame callbacks, colour management), `mpv/` (libmpv), `player/` (the bridge,
+  the player, its video and its controls).
+
+## Progress
+
+Verified from logs with the Vulkan validation layers on. Nothing here has
+been checked by eye or by hand yet.
+
+- [x] Mode switch, build wiring, this document
+- [x] Window, Vulkan device, Compose scene running `App()`: first frame ~2 s
+      after launch
+- [x] Player: mpv on the video subsurface. 1080p SDR (nvdec): 0 drops;
+      4K HDR10 HEVC (nvdec, p010, zero-copy): 60/60 fps, 0 drops after the
+      first second
+- [x] Controls page on its subsurface: loads, frames shown, page protocol and
+      messages as on macOS, input routed to it
+- [x] HDR: the source as it is, described with color-management-v1 on a
+      10-bit pass-through swapchain; SDR untouched
+- [x] Teardown: clean on window close and on SIGINT/SIGTERM (under 0.5 s),
+      players disposed before the device, WebKit released on its thread
+- [x] Validation layers: no messages in any run
+- [x] mpv.conf with profiles; HDR from the user's target options (4K HDR10
+      under a profile with `target-prim=display-p3`, `target-peak=300`:
+      described as such, 60 fps looped, 0 drops)
+- [x] First hand tests (2026-12-25): browsing, playback with the controls,
+      hover, fullscreen toggles, leaving the player; the issues they found
+      are fixed (see the lessons above), each reproduced and re-checked here
+      with the validation layers on
+- [ ] By hand: the rest of the checklist below (scrolling directions in the
+      page, fractional scales, window state across restarts)
+- [ ] Text input methods (IME): typing works through key events; composed
+      input (CJK) is not wired to Compose's input method session yet
+- [ ] Close to tray: the window always quits on close
+- [ ] Packaging: the libraries ship inside the desktop jar; installers and the
+      AUR package are untouched
+
+Matching upstream's Linux build as it is: no picture-in-picture (upstream has
+none on Linux), and file dialogs and the tray go through AWT (XWayland).
+
+## To check by hand
+
+1. Browse: clicks, hover, scrolling (wheel and touchpad, both directions,
+   horizontal rows), text fields, copy and paste.
+2. Keys: arrows/Tab navigation, Esc back, F11 fullscreen.
+3. Window: maximize, fullscreen and back, resize, close; reopening keeps
+   size, maximized and fullscreen state.
+4. Play a stream: the controls show over the video, hide after a while with
+   the pointer, come back on movement; play/pause, seek, volume, tracks,
+   subtitles, fullscreen from the controls, Esc to leave.
+5. Scrolling inside the controls (lists) goes the right way.
+6. HDR: an HDR stream looks right (not washed out or dim); an SDR stream after
+   it looks normal.
+7. A fractional scale (1.25, 1.5): sharp UI and video, clicks land where aimed.

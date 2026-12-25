@@ -139,7 +139,9 @@ private fun NativePlayerSurface(
 ) {
     val platformDensity = LocalNuvioPlatformDensity.current
     val host = remember { NativePlayerHost() }
-    val controller = remember(host) { NativePlayerController(host) }
+    val controller = remember(host) {
+        if (com.nuvio.app.wayland.WaylandMode.enabled) com.nuvio.app.wayland.player.WaylandPlayerSlots.controller(host) else NativePlayerController(host)
+    }
     val hostFirstPaintComplete = remember { mutableStateOf(false) }
     val hostFirstFullSizePaintComplete = remember { mutableStateOf(false) }
     val playbackHeaders = remember(sourceHeaders) { sanitizePlaybackHeaders(sourceHeaders) }
@@ -363,7 +365,9 @@ private fun NativePlayerSurface(
     ) {
         // SwingPanel keeps the stable AWT host. PiP moves only the native player
         // surface to the independent window, so Compose never loses its host peer.
-        CompositionLocalProvider(LocalDensity provides platformDensity) {
+        if (com.nuvio.app.wayland.WaylandMode.enabled) {
+            com.nuvio.app.wayland.player.WaylandPlayerSlot(host, Modifier.fillMaxSize())
+        } else CompositionLocalProvider(LocalDensity provides platformDensity) {
             SwingPanel(
                 factory = { host },
                 modifier = if (isInPip) {

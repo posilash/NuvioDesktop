@@ -95,6 +95,7 @@ fun main(args: Array<String>) {
     AppIconRepository.ensureLoaded()
     AutoSyncPreferencesDesktop.initialize()
     DiscordPresenceManager.start()
+    if (com.nuvio.app.wayland.WaylandMode.enabled) com.nuvio.app.wayland.runWaylandApplication()
 
     application {
         val appIconState by AppIconRepository.state.collectAsState()

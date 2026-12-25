@@ -2009,3 +2009,6 @@ composeCompiler {
         reportsDestination = layout.buildDirectory.dir("compose_reports")
     }
 }
+
+// Native Wayland mode (WAYLAND.md).
+apply(from = "wayland.gradle.kts")

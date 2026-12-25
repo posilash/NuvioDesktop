@@ -314,7 +314,7 @@ internal object NativePlayerBridge {
         when (platform) {
             DesktopHostOs.MACOS -> "libplayer_bridge.dylib"
             DesktopHostOs.WINDOWS -> "player_bridge.dll"
-            DesktopHostOs.LINUX -> "libplayer_bridge.so"
+            DesktopHostOs.LINUX -> if (com.nuvio.app.wayland.WaylandMode.enabled) "libplayer_bridge_wayland.so" else "libplayer_bridge.so"
             DesktopHostOs.UNKNOWN -> "player_bridge"
         }
 
