@@ -171,9 +171,10 @@ name in them):
 
 New:
 
-- `composeApp/wayland.gradle.kts`: LWJGL, the two native libraries.
-- `native/linux-wayland/player_bridge.c`: the bridge's JNI entry points,
-  forwarded to `WaylandPlayerBridge`.
+- `composeApp/wayland.gradle.kts`: LWJGL, the two native libraries. The
+  bridge's JNI entry points are generated from `NativePlayerBridge`'s compiled
+  externals, each forwarded to `WaylandPlayerBridge`; the build fails if one
+  has no counterpart there.
 - `native/linux-wayland/wpe_controls.c`: the WPEPlatform display, toplevel and
   view, and the controls page on WebKit's thread.
 - `wayland/`: the host. `WaylandApplication` (startup, the window's events,
