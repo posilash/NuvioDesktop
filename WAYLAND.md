@@ -212,6 +212,35 @@ Matching upstream's Linux build as it is: no picture-in-picture and no close
 to tray (upstream offers both only on other systems), and file dialogs go
 through AWT (XWayland).
 
+## Possible follow-ups
+
+Not built; scoped so they can be picked up later.
+
+- **Picture-in-picture.** Upstream's PiP is Windows/macOS only: its
+  `DesktopPlayerPictureInPicture` builds an always-on-top AWT dialog and has
+  the native bridge reparent the video into it. In this mode, without
+  changing upstream files: a second GLFW toplevel (borderless, resizable,
+  kept to the video's aspect ratio, titled "Picture-in-Picture" so existing
+  compositor float/pin rules match it), the video and controls outputs moved
+  into it and back (mpv's render context and the WebKit page stay, only
+  their subsurfaces and swapchains are rebuilt), the controls state given
+  `pipLabel` and `isInPip`, the page's `pip` message taken, and
+  `toggleFullscreen` exiting PiP as upstream does. Upstream's controller
+  keeps its part: `NativePlayerController.setPictureInPictureActive` (its
+  resize mode). Wayland lets no client place itself or stay on top; that is
+  the compositor's (rules). About 450-550 lines.
+- **Close to tray.** Upstream offers it on Windows only (AWT's tray, which
+  most Linux trays do not show). A StatusNotifierItem over D-Bus (dbus-java
+  is already a dependency) with Open/Quit, the window hidden on close; the
+  setting appears only if `DesktopTraySettings.isSupported` allows it (an
+  upstream hook line).
+- **File dialogs.** Upstream's two `FileDialog`s (external player, subtitle
+  font) open through XWayland on a stock JDK, whose AWT has only the X11
+  toolkit: not attached to the window, possibly soft at fractional scales.
+  Options: the XDG desktop portal's file chooser (native, attached; needs
+  hooks at the two call sites), or a Wakefield JDK's Wayland AWT toolkit
+  (`-Dawt.toolkit.name=WLToolkit`), untested alongside this mode.
+
 ## To check by hand
 
 1. Browse: clicks, hover, scrolling (wheel and touchpad, both directions,
