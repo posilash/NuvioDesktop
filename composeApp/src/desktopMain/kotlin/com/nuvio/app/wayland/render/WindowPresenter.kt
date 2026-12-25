@@ -156,6 +156,9 @@ internal class WindowPresenter(
         log.i { "window format $format, present mode $presentMode, composite alpha $compositeAlpha" }
     }
 
+    /** Called once, on the presenter thread, when the window first shows a frame (it is mapped). */
+    @Volatile var onFirstFrame: (() -> Unit)? = null
+
     fun start() = thread.start()
 
     /** The framebuffer size the window has now. */
@@ -230,6 +233,7 @@ internal class WindowPresenter(
             if (scene != null && !firstScenePresented) {
                 firstScenePresented = true
                 log.i { "first frame on screen ${java.lang.management.ManagementFactory.getRuntimeMXBean().uptime} ms after start" }
+                onFirstFrame?.invoke()
             }
             when (presented) {
                 VK_SUCCESS -> Unit

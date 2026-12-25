@@ -40,6 +40,9 @@ internal class PlayerSlot(val id: Long) {
         listener?.invoke(bounds)
     }
 
+    /** The same bounds again: they are in pixels, and what they mean changed (the window's scale). */
+    fun redeliver(): Unit = synchronized(this) { listener?.invoke(bounds) }
+
     /** Listens to the bounds, starting with the current ones; null stops. */
     fun listen(listener: ((IntRect?) -> Unit)?): Unit = synchronized(this) {
         this.listener = listener
@@ -57,6 +60,9 @@ internal object WaylandPlayerSlots {
     }
 
     fun byId(id: Long): PlayerSlot? = byId[id]
+
+    /** The window's scale changed: every player places itself again. */
+    fun scaleChanged() = byId.values.forEach(PlayerSlot::redeliver)
 
     /** The desktop player controller, with the slot standing in for the AWT host's native view. */
     fun controller(host: NativePlayerHost): NativePlayerController {

@@ -32,6 +32,7 @@ import com.nuvio.app.wayland.input.Keysyms
 import com.nuvio.app.wayland.mpv.LibMpv
 import com.nuvio.app.wayland.player.ControlsPage
 import com.nuvio.app.wayland.player.WaylandPlayerBridge
+import com.nuvio.app.wayland.player.WaylandPlayerSlots
 import com.nuvio.app.wayland.render.SceneFrames
 import com.nuvio.app.wayland.render.WindowPresenter
 import com.nuvio.app.wayland.scene.SceneHost
@@ -198,9 +199,12 @@ internal fun runWaylandApplication() {
         private var mods = 0
 
         override fun onResized(width: Int, height: Int, scale: Float) {
+            val scaleChanged = scale != WaylandHost.scale
             WaylandHost.scale = scale
             presenter.resize(width, height)
             EventQueue.invokeLater { scene.resize(width, height, scale) }
+            // Player areas are in pixels: at the same size they would not move, but their logical size did.
+            if (scaleChanged) WaylandPlayerSlots.scaleChanged()
         }
 
         override fun onPointerMoved(x: Double, y: Double) {
@@ -354,8 +358,10 @@ internal fun runWaylandApplication() {
         scene.setContent { WaylandAppContent(fullscreen.value) }
     }
     presenter.resize(fbWidth, fbHeight)
+    // Fullscreen only once the window is on screen: asked for before it is
+    // mapped, GLFW (with libdecor) may never map it, or not fullscreen it.
+    if (startFullscreen) presenter.onFirstFrame = { GlfwThread.post { window.setFullscreen(true) } }
     presenter.start()
-    if (startFullscreen) window.setFullscreen(true)
     window.show()
     log.i { "running natively on Wayland, ${gpu.deviceName}" }
 

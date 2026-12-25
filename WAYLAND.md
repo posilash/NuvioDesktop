@@ -114,6 +114,12 @@ Not its code; these are facts about the platform it established.
   (inode) and layout, or an old frame stays on screen at its old size. And
   the host holds a reference on every buffer it was handed until it releases
   it: releasing one WebKit already freed crashes in wpe_view_buffer_released.
+- Fullscreen is requested once the window is on screen (its first frame):
+  asked for before GLFW (with libdecor) has mapped it, the window may never
+  map, or map without going fullscreen.
+- Subsurface positions and sizes are logical, player areas are in pixels: a
+  scale change places every player again, even when its pixels stay the same
+  (fullscreen), or the video and controls keep the old logical size.
 - One thread waiting on its own Wayland queue must return as soon as queued
   events are dispatched; polling after that sleeps through the wait with
   the event in hand (it held every UI frame up to 250 ms).
@@ -186,8 +192,9 @@ been checked by eye or by hand yet.
       hover, fullscreen toggles, leaving the player; the issues they found
       are fixed (see the lessons above), each reproduced and re-checked here
       with the validation layers on
-- [ ] By hand: the rest of the checklist below (scrolling directions in the
-      page, fractional scales, window state across restarts)
+- [x] Scrolling in the page (by hand); fractional scales 1.25 and 1.6,
+      including switching while playing in fullscreen; starting in fullscreen
+      (traced: placements and sizes as expected)
 - [ ] Text input methods (IME): typing works through key events; composed
       input (CJK) is not wired to Compose's input method session yet
 - [x] Fallback: when the mode cannot start (no Vulkan GPU, GLFW without
