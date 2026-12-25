@@ -8,7 +8,6 @@ import com.nuvio.app.wayland.gpu.Vk
 import com.nuvio.app.wayland.gpu.vkCheck
 import com.nuvio.app.wayland.mpv.Mpv
 import com.nuvio.app.wayland.wl.ColorDescription
-import com.nuvio.app.wayland.wl.Subsurface
 import com.nuvio.app.wayland.wl.SurfaceColor
 import org.lwjgl.vulkan.EXTSwapchainColorspace
 import org.lwjgl.system.MemoryStack
@@ -32,19 +31,18 @@ import java.util.concurrent.locks.LockSupport
 import kotlin.math.roundToInt
 
 /**
- * A player's video: its own subsurface below the window, which mpv renders
- * into directly (the swapchain images are mpv's render targets), on its own
- * thread, as frames come.
+ * A player's video, rendered into its host surface (above the window, as
+ * upstream's native player draws into its AWT host): mpv renders into the
+ * surface's swapchain images directly, on its own thread, as frames come.
  *
  * Every binary semaphore stays with the host: mpv waits on and signals
  * timeline values only, so a render that fails, which may or may not have
  * touched its semaphores (render_vk.h leaves that open), cannot leave a
  * binary semaphore in an unknown state.
  */
-internal class VideoOutput(private val mpv: Mpv) : AutoCloseable {
+internal class VideoOutput(private val mpv: Mpv, private val host: PlayerHostSurface) : AutoCloseable {
     private val log = Logger.withTag("WaylandVideo")
     private val gpu: GpuDevice = WaylandHost.gpu
-    private val subsurface = Subsurface(WaylandHost.globals, WaylandHost.wlSurface, above = false)
     private val vkSurface: Long = stackPush().use { s ->
         val handle = s.mallocLong(1)
         vkCheck(
@@ -53,7 +51,7 @@ internal class VideoOutput(private val mpv: Mpv) : AutoCloseable {
                 VkWaylandSurfaceCreateInfoKHR.calloc(s)
                     .sType(KHRWaylandSurface.VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR)
                     .display(WaylandHost.wlDisplay)
-                    .surface(subsurface.surface.address()),
+                    .surface(host.surface.address()),
                 null, handle,
             ),
             "vkCreateWaylandSurfaceKHR",
@@ -65,7 +63,7 @@ internal class VideoOutput(private val mpv: Mpv) : AutoCloseable {
     // With a colour manager the surface is always pass-through and described
     // by us (no description is sRGB), so a driver never attaches its own.
     private val color: SurfaceColor? = WaylandHost.globals.takeIf { it.colorManager != MemorySegment.NULL }
-        ?.let { SurfaceColor(it, subsurface.surface) }
+        ?.let { SurfaceColor(it, host.surface) }
     private var description: ColorDescription? = null
     private var colorDecided = false
 
@@ -251,19 +249,10 @@ internal class VideoOutput(private val mpv: Mpv) : AutoCloseable {
             layoutChanged = false
             if (area == null || area.width <= 1 || area.height <= 1) {
                 destroySwapchain()
-                subsurface.hide()
+                host.hideForVideo()
                 return
             }
-            val scale = WaylandHost.scale
-            if (subsurface.place(
-                    (area.left / scale).roundToInt(),
-                    (area.top / scale).roundToInt(),
-                    (area.width / scale).roundToInt(),
-                    (area.height / scale).roundToInt(),
-                )
-            ) {
-                WaylandHost.requestWindowCommit()
-            }
+            // The slot places the host surface; the video fills it.
             if (area.width != width || area.height != height || swapchain == VK_NULL_HANDLE) {
                 try {
                     createSwapchain(s, area.width, area.height)
@@ -497,8 +486,7 @@ internal class VideoOutput(private val mpv: Mpv) : AutoCloseable {
         (acquired.toList() + listOf(ready, rendered)).forEach { vkDestroySemaphore(gpu.device, it, null) }
         vkDestroySurfaceKHR(gpu.instance, vkSurface, null)
         color?.close()
-        subsurface.close()
-        WaylandHost.requestWindowCommit()
+        host.releaseVideo()
     }
 
     // Last, after every property: the thread started here uses them.

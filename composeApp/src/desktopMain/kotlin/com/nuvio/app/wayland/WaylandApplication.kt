@@ -121,6 +121,12 @@ internal fun runWaylandApplication() {
         private val cursors = HashMap<Int, Long>()
 
         @Volatile private var sceneCursor: Cursor? = null
+        @Volatile private var overClickable = false
+
+        override fun setOverClickable(over: Boolean) {
+            overClickable = over
+            GlfwThread.post { applyCursor(sceneCursor) }
+        }
 
         override fun setPointerIcon(icon: PointerIcon) {
             // Compose Desktop's PointerIcon is an AWT cursor; its class is
@@ -140,6 +146,8 @@ internal fun runWaylandApplication() {
                 return
             }
             val shape = when (cursor?.type) {
+                // Upstream's hand over clickables, only where the scene chose no cursor of its own.
+                null, Cursor.DEFAULT_CURSOR -> if (overClickable) GLFW_POINTING_HAND_CURSOR else 0
                 Cursor.HAND_CURSOR -> GLFW_POINTING_HAND_CURSOR
                 Cursor.TEXT_CURSOR -> GLFW_IBEAM_CURSOR
                 Cursor.CROSSHAIR_CURSOR -> GLFW_CROSSHAIR_CURSOR
@@ -192,6 +200,7 @@ internal fun runWaylandApplication() {
 
     val listener = object : WindowListener {
         // Input over a player's controls goes to the page, the rest to the scene.
+        private var compositorFullscreen = startFullscreen
         private var hoverPage: ControlsPage? = null
         private var capturePage: ControlsPage? = null
         private var pointerX = 0.0
@@ -200,6 +209,18 @@ internal fun runWaylandApplication() {
         private var mods = 0
 
         override fun onResized(width: Int, height: Int, scale: Float) {
+            // Fullscreen as the compositor has it, which it can change on its own.
+            val fills = window.fillsAMonitor(width, height)
+            if (!fills) window.forgetFullscreen()
+            if (fills != compositorFullscreen) {
+                compositorFullscreen = fills
+                EventQueue.invokeLater {
+                    if (fullscreen.value != fills) {
+                        fullscreen.value = fills
+                        DesktopWindowModeStorage.saveWasFullscreen(fills)
+                    }
+                }
+            }
             val scaleChanged = scale != WaylandHost.scale
             WaylandHost.scale = scale
             presenter.resize(width, height)
@@ -238,8 +259,14 @@ internal fun runWaylandApplication() {
             heldButtons = if (pressed) heldButtons or (1 shl button) else heldButtons and (1 shl button).inv()
             val page = capturePage ?: hoverPage
             if (page != null) {
-                // The page numbers buttons as X does: 1 left, 2 middle, 3 right, 8 back, 9 forward.
-                val pageButton = when (button) { 0 -> 1; 1 -> 3; 2 -> 2; 3 -> 8; 4 -> 9; else -> 0 }
+                // The thumb buttons seek, as upstream's Linux bridge has them: the
+                // page's own back/forward handler never sees them on Linux.
+                if (button == GLFW_MOUSE_BUTTON_4 || button == GLFW_MOUSE_BUTTON_5) {
+                    if (pressed) page.onMessage(if (button == GLFW_MOUSE_BUTTON_4) "seekBack" else "seekForward", 0.0)
+                    return
+                }
+                // The page numbers buttons as X does: 1 left, 2 middle, 3 right.
+                val pageButton = when (button) { 0 -> 1; 1 -> 3; 2 -> 2; else -> 0 }
                 if (pageButton != 0) page.pointerButton(pageButton, pressed, pointerX, pointerY, Keysyms.modifiers(mods))
                 capturePage = if (heldButtons != 0) page else null
                 return
@@ -347,6 +374,7 @@ internal fun runWaylandApplication() {
 
     val (fbWidth, fbHeight, scale) = window.framebuffer()
     WaylandHost.attach(gpu, window.wlDisplay, window.wlSurface, presenter::requestPresent)
+    com.nuvio.app.wayland.player.ControlsLibrary.hostAttached()
     WaylandHost.setCursor = { name -> GlfwThread.post { sceneWindow.applyCss(name) } }
     WaylandHost.scale = scale
     EventQueue.invokeAndWait {

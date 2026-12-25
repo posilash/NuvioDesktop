@@ -77,19 +77,40 @@ internal class GlfwWindow(
     val isFullscreen: Boolean get() = glfwGetWindowMonitor(handle) != NULL
     val isFocused: Boolean get() = glfwGetWindowAttrib(handle, GLFW_FOCUSED) == GLFW_TRUE
 
+    /**
+     * Whether the window is fullscreen, as the compositor has it: it fills a
+     * monitor. GLFW only knows what it asked for, and the compositor can end
+     * fullscreen (another window taking over, its own key binding) or start it.
+     */
+    fun fillsAMonitor(width: Int, height: Int): Boolean {
+        val monitors = glfwGetMonitors() ?: return false
+        return (0 until monitors.limit()).any { i ->
+            glfwGetVideoMode(monitors.get(i))?.let { it.width() == width && it.height() == height } == true
+        }
+    }
+
     fun setFullscreen(fullscreen: Boolean) {
-        if (fullscreen == isFullscreen) return
+        val (width, height) = framebuffer()
+        if (fullscreen == fillsAMonitor(width, height) && fullscreen == isFullscreen) return
+        // Wayland has no window position; the compositor fullscreens on the
+        // output the window is on whatever monitor is named, which GLFW
+        // requires and the protocol only treats as a preference.
+        val monitor = glfwGetPrimaryMonitor()
+        val mode = glfwGetVideoMode(monitor) ?: return
         if (fullscreen) {
-            // Wayland has no window position; the compositor fullscreens on the
-            // output the window is on whatever monitor is named, which GLFW
-            // requires and the protocol only treats as a preference.
-            val monitor = glfwGetPrimaryMonitor()
-            val mode = glfwGetVideoMode(monitor) ?: return
             glfwSetWindowMonitor(handle, monitor, 0, 0, mode.width(), mode.height(), GLFW_DONT_CARE)
         } else {
+            // GLFW asks the compositor to leave fullscreen only if it thinks the
+            // window is fullscreen, not when the compositor made it so.
+            if (!isFullscreen) glfwSetWindowMonitor(handle, monitor, 0, 0, mode.width(), mode.height(), GLFW_DONT_CARE)
             glfwSetWindowMonitor(handle, NULL, 0, 0, restoreWidth, restoreHeight, GLFW_DONT_CARE)
             if (restoreMaximized) glfwMaximizeWindow(handle)
         }
+    }
+
+    /** The compositor ended fullscreen: GLFW, which asked for it, still thinks it is. */
+    fun forgetFullscreen() {
+        if (isFullscreen) glfwSetWindowMonitor(handle, NULL, 0, 0, restoreWidth, restoreHeight, GLFW_DONT_CARE)
     }
 
     private var restoreWidth = widthDp

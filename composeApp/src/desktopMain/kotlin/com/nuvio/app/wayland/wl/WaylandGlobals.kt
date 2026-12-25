@@ -23,6 +23,7 @@ internal class WaylandGlobals private constructor(val display: MemorySegment) {
     var subcompositor: MemorySegment = MemorySegment.NULL; private set
     var viewporter: MemorySegment = MemorySegment.NULL; private set
     var colorManager: MemorySegment = MemorySegment.NULL; private set
+    var shm: MemorySegment = MemorySegment.NULL; private set
 
     /** What the colour manager supports (color-management-v1 enums). */
     val colorFeatures = mutableSetOf<Int>()
@@ -84,6 +85,7 @@ internal class WaylandGlobals private constructor(val display: MemorySegment) {
         subcompositor = bind("wl_subcompositor", WaylandClient.iface("wl_subcompositor"), 1)
         viewporter = bind("wp_viewporter", ProtocolInterface.viewporter.segment, 1)
         colorManager = bind("wp_color_manager_v1", ProtocolInterface.colorManager.segment, 1)
+        shm = bind("wl_shm", WaylandClient.iface("wl_shm"), 1)
         if (colorManager != MemorySegment.NULL) {
             val valueType = MethodType.methodType(Void.TYPE, MemorySegment::class.java, MemorySegment::class.java, Int::class.java)
             val valueDescriptor = FunctionDescriptor.ofVoid(ADDRESS, ADDRESS, JAVA_INT)

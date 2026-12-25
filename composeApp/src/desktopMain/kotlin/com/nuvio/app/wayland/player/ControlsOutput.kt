@@ -9,6 +9,7 @@ import com.nuvio.app.wayland.gpu.Libc
 import com.nuvio.app.wayland.gpu.Vk
 import com.nuvio.app.wayland.gpu.vkCheck
 import com.nuvio.app.wayland.wl.Subsurface
+import java.lang.foreign.MemorySegment
 import java.util.concurrent.locks.LockSupport
 import kotlin.math.roundToInt
 import org.lwjgl.system.MemoryStack
@@ -34,7 +35,8 @@ import org.lwjgl.vulkan.VkSwapchainCreateInfoKHR
 import org.lwjgl.vulkan.VkWaylandSurfaceCreateInfoKHR
 
 /**
- * The controls page's frames, shown on a subsurface above the window.
+ * The controls page's frames, shown on a subsurface right above the player's
+ * host surface.
  *
  * Each WebKit buffer (a dma-buf) is imported once and blitted into this
  * surface's swapchain; WebKit's output is premultiplied, and so is the
@@ -42,12 +44,14 @@ import org.lwjgl.vulkan.VkWaylandSurfaceCreateInfoKHR
  * the GPU has finished reading it.
  */
 internal class ControlsOutput(
+    /** The player's host surface, which the controls sit right above. */
+    aboveSurface: MemorySegment,
     private val onRendered: (Long) -> Unit,
     private val onReleased: (Long) -> Unit,
 ) : AutoCloseable {
     private val log = Logger.withTag("WaylandControls")
     private val gpu: GpuDevice = WaylandHost.gpu
-    private val subsurface = Subsurface(WaylandHost.globals, WaylandHost.wlSurface, above = true)
+    private val subsurface = Subsurface(WaylandHost.globals, WaylandHost.wlSurface, above = true, aboveSibling = aboveSurface)
     private val vkSurface: Long = stackPush().use { s ->
         val handle = s.mallocLong(1)
         vkCheck(

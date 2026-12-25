@@ -25,6 +25,10 @@ import androidx.compose.ui.platform.WindowInfo
 import androidx.compose.ui.platform.registerSkikoComposeImplementation
 import androidx.compose.ui.scene.CanvasLayersComposeScene
 import androidx.compose.ui.scene.ComposeScene
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.SemanticsOwner
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -62,6 +66,8 @@ import kotlin.concurrent.withLock
 /** What the scene needs from the window, which lives on the GLFW thread. */
 internal interface SceneWindow {
     fun setPointerIcon(icon: PointerIcon)
+    /** Whether the pointer is over something clickable: a hand where the scene's cursor is the default. */
+    fun setOverClickable(over: Boolean)
     fun clipboardText(): String?
     fun setClipboardText(text: String)
     fun openUri(uri: String)
@@ -131,6 +137,16 @@ internal class SceneHost(
     /** Input methods for the scene's text fields, set once the window exists. */
     var textInputMethod: TextInputMethod? = null
 
+    // The hand over clickables (below). Declared before the scene, which
+    // reports its semantics owners while it is being made.
+    // Later owners are layers drawn above earlier ones (popups, dialogs).
+    private val semanticsOwners = java.util.concurrent.CopyOnWriteArrayList<SemanticsOwner>()
+    private var handShown = false
+    private var lastLookupNanos = 0L
+    private var lastLookupAt: Offset? = null
+    private var lastScrollNanos = 0L
+    private val handTimer = javax.swing.Timer(0) { updateHand(force = true) }.apply { isRepeats = false }
+
     private var wantFrame = true
     private var awaitingPresent = false
     private var closed = false
@@ -179,6 +195,14 @@ internal class SceneHost(
         override val fontFamilyResolver: FontFamily.Resolver get() = this@SceneHost.fontFamilyResolver
         override fun setPointerIcon(pointerIcon: PointerIcon) = window.setPointerIcon(pointerIcon)
         override fun requestFocus(): Boolean = true
+
+        // The scene's semantics, for the hand cursor over clickables.
+        override val semanticsOwnerListener = object : PlatformContext.SemanticsOwnerListener {
+            override fun onSemanticsOwnerAppended(semanticsOwner: SemanticsOwner) { semanticsOwners += semanticsOwner }
+            override fun onSemanticsOwnerRemoved(semanticsOwner: SemanticsOwner) { semanticsOwners -= semanticsOwner }
+            override fun onSemanticsChange(semanticsOwner: SemanticsOwner) = Unit
+            override fun onLayoutChange(semanticsOwner: SemanticsOwner, semanticsNodeId: Int) = Unit
+        }
 
         // A focused text field's input method session (IME).
         override suspend fun startInputMethod(request: PlatformTextInputMethodRequest): Nothing =
@@ -300,6 +324,86 @@ internal class SceneHost(
         requestFrame()
     }
 
+    // -- The hand over clickables, as upstream's ClickableHandCursor finds it. --
+
+
+    private fun scheduleHand(delayMs: Int) {
+        handTimer.initialDelay = delayMs.coerceAtLeast(1)
+        handTimer.restart()
+    }
+
+    private fun onPointerActivity(type: PointerEventType) {
+        val now = System.nanoTime()
+        when {
+            type == PointerEventType.Scroll -> {
+                // No semantics walk while the wheel turns; once after it rests.
+                lastScrollNanos = now
+                scheduleHand(HAND_WHEEL_QUIET_MS)
+            }
+            type == PointerEventType.Exit || buttons != 0 -> {
+                handTimer.stop()
+                lastLookupAt = null
+                showHand(false)
+            }
+            type == PointerEventType.Move -> {
+                val sinceScroll = now - lastScrollNanos
+                if (sinceScroll < HAND_WHEEL_QUIET_MS * 1_000_000L) {
+                    scheduleHand((HAND_WHEEL_QUIET_MS - sinceScroll / 1_000_000L).toInt())
+                    return
+                }
+                val sinceLookup = now - lastLookupNanos
+                if (sinceLookup < HAND_THROTTLE_MS * 1_000_000L) {
+                    scheduleHand((HAND_THROTTLE_MS - sinceLookup / 1_000_000L).toInt())
+                    return
+                }
+                handTimer.stop()
+                updateHand(force = false)
+            }
+            else -> {
+                handTimer.stop()
+                updateHand(force = true)
+            }
+        }
+    }
+
+    private fun updateHand(force: Boolean) {
+        if (closed || buttons != 0) return
+        val at = position
+        val previous = lastLookupAt
+        val minMove = HAND_MIN_MOVE_DP * density.density
+        if (!force && previous != null && kotlin.math.abs(at.x - previous.x) < minMove && kotlin.math.abs(at.y - previous.y) < minMove) return
+        lastLookupNanos = System.nanoTime()
+        lastLookupAt = at
+        showHand(isOverClickable(at))
+    }
+
+    private fun showHand(over: Boolean) {
+        if (over == handShown) return
+        handShown = over
+        window.setOverClickable(over)
+    }
+
+    private fun isOverClickable(at: Offset): Boolean {
+        val target = runCatching {
+            val owner = semanticsOwners.lastOrNull { it.rootSemanticsNode.boundsInWindow.contains(at) } ?: return false
+            findClickable(owner.rootSemanticsNode, at)
+        }.getOrNull() ?: return false
+        val config = target.config
+        return !config.contains(SemanticsProperties.Disabled) &&
+            !config.contains(SemanticsProperties.EditableText) &&
+            !config.contains(SemanticsActions.SetText)
+    }
+
+    /** The deepest clickable node under [at], preferring children drawn last (on top). */
+    private fun findClickable(node: SemanticsNode, at: Offset): SemanticsNode? {
+        val children = node.children
+        for (index in children.indices.reversed()) {
+            val child = children[index]
+            if (child.boundsInWindow.contains(at)) findClickable(child, at)?.let { return it }
+        }
+        return node.takeIf { it.config.contains(SemanticsActions.OnClick) }
+    }
+
     fun pointerMoved(x: Double, y: Double) {
         position = Offset(x.toFloat(), y.toFloat())
         sendPointer(PointerEventType.Move)
@@ -339,6 +443,8 @@ internal class SceneHost(
             keyboardModifiers = keyboardModifiers(),
             button = button,
         )
+        // After Compose handled it, so its own cursor choice is in place.
+        onPointerActivity(type)
     }
 
     private fun keyboardModifiers() = PointerKeyboardModifiers(
@@ -375,6 +481,7 @@ internal class SceneHost(
 
     fun close() {
         closed = true
+        handTimer.stop()
         scene.close()
         recomposer.close()
         lock.withLock {
@@ -389,6 +496,10 @@ internal class SceneHost(
     }
 
     private companion object {
+        // Upstream's ClickableHandCursor timings.
+        const val HAND_THROTTLE_MS = 32
+        const val HAND_WHEEL_QUIET_MS = 120
+        const val HAND_MIN_MOVE_DP = 2f
         // Skia wraps a VkImage only with both transfer bits (GrVkGpu check_image_info).
         const val TARGET_USAGE = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT or VK_IMAGE_USAGE_TRANSFER_SRC_BIT or
             VK_IMAGE_USAGE_TRANSFER_DST_BIT or VK_IMAGE_USAGE_SAMPLED_BIT

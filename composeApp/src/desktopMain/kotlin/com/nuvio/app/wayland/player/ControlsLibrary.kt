@@ -69,6 +69,7 @@ internal object ControlsLibrary {
 
     /** At exit, after the last page closed: WebKit's objects go on its own thread. */
     fun shutdown() {
+        synchronized(this) { warm?.page?.close(); warm = null }
         if (!started) return
         bound?.shutdown?.invoke()
     }
@@ -160,7 +161,15 @@ internal object ControlsLibrary {
     }
 
     /** A page handle, or null when the controls are unavailable. */
-    fun open(url: String, events: ControlsPageEvents): Page? {
+    /** A page for a player: adopted from the warm-up when there is one, so already loaded. */
+    class Opened(val page: Page, val loaded: Boolean?, val ready: Boolean)
+
+    fun open(url: String, events: ControlsPageEvents): Opened? {
+        adopt(url, events)?.let { return it }
+        return create(url, events)?.let { Opened(it, loaded = null, ready = false) }
+    }
+
+    private fun create(url: String, events: ControlsPageEvents): Page? {
         val library = bound ?: return null
         val id = ids.getAndIncrement()
         pages[id] = events
@@ -175,7 +184,79 @@ internal object ControlsLibrary {
         return Page(library, handle, id)
     }
 
-    class Page internal constructor(private val l: Bound, private val handle: MemorySegment, private val id: Long) : AutoCloseable {
+    // -- The warm-up, as upstream's Linux bridge does it ------------------------
+    // A hidden page loads the controls page at start; the next player adopts
+    // it, already parsed and rendering, and a new one is warmed for the open
+    // after. Until adopted, its frames go straight back to WebKit.
+
+    @Volatile private var warmUrl: String? = null
+    @Volatile private var hostReady = false
+    private var warm: Warm? = null // guarded by this
+
+    private class Warm(val url: String, val id: Long, val page: Page, val events: WarmEvents)
+
+    private class WarmEvents : ControlsPageEvents {
+        @Volatile var loaded: Boolean? = null
+        @Volatile var ready = false
+        private var page: Page? = null
+        private val early = mutableListOf<Long>()
+
+        @Synchronized fun attach(page: Page) {
+            this.page = page
+            early.forEach { page.rendered(it); page.released(it) }
+            early.clear()
+        }
+
+        @Synchronized override fun onFrame(buffer: Long, fd: Int, fourcc: Int, modifier: Long, offset: Int, stride: Int, width: Int, height: Int, fence: Int) {
+            if (fence >= 0) Libc.close(fence)
+            val page = page ?: return run { early += buffer }
+            page.rendered(buffer)
+            page.released(buffer)
+        }
+
+        override fun onBuffersChanged(buffers: Set<Long>) = Unit
+        override fun onMessage(type: String, value: Double) { if (type == "controlsReady") ready = true }
+        override fun onCursor(name: String) = Unit
+        override fun onLoaded(ok: Boolean) { loaded = ok }
+    }
+
+    /** The bridge's warm-up, asked for at app start, possibly before the window exists. */
+    fun requestWarmUp(url: String) {
+        warmUrl = url
+        if (hostReady) warmUp()
+    }
+
+    /** The host can now make pages (its GPU is known). */
+    fun hostAttached() {
+        hostReady = true
+        warmUp()
+    }
+
+    private fun warmUp() {
+        val url = warmUrl ?: return
+        Thread({
+            synchronized(this) {
+                if (warm != null) return@Thread
+                val events = WarmEvents()
+                val page = create(url, events) ?: return@Thread
+                events.attach(page)
+                warm = Warm(url, page.id, page, events)
+            }
+        }, "nuvio-wayland-controls-warmup").apply { isDaemon = true; start() }
+    }
+
+    private fun adopt(url: String, events: ControlsPageEvents): Opened? {
+        val adopted = synchronized(this) {
+            val w = warm?.takeIf { it.url == url } ?: return null
+            warm = null
+            pages[w.id] = events
+            w
+        }
+        warmUp()
+        return Opened(adopted.page, adopted.events.loaded, adopted.events.ready)
+    }
+
+    class Page internal constructor(private val l: Bound, private val handle: MemorySegment, internal val id: Long) : AutoCloseable {
         // Called from several threads (the window's input, the player, the
         // output); none may reach the native page once it is freed.
         private val lifecycle = java.util.concurrent.locks.ReentrantReadWriteLock()

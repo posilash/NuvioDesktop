@@ -24,9 +24,9 @@ Status and progress are tracked at the end of this file.
 ## Architecture
 
 ```
- xdg_toplevel (GLFW)      the app: Compose scene, Skia Ganesh on Vulkan
-   ├─ wl_subsurface above  the player controls page (WPE WebKit, dmabuf)
-   └─ wl_subsurface below  the video (mpv render API, Vulkan), HDR-capable
+ xdg_toplevel (GLFW)        the app: Compose scene, Skia Ganesh on Vulkan
+   └─ wl_subsurface above    the player's host: black, then the video
+        └─ wl_subsurface above   the player controls page (WPE WebKit, dmabuf)
 ```
 
 ### One Vulkan device, owned by the host
@@ -69,8 +69,13 @@ the controls page are reused as they are. The bridge's native library is a
 thin JNI shim into Kotlin (`wayland/player`), because the player shares the
 host's Vulkan device, queue locks and surfaces.
 
-- mpv: render API, Vulkan, imported device. The video has its own
-  `wl_subsurface` below the window, so only it ever leaves sRGB: HDR video is
+- The player's host: what upstream's AWT `NativePlayerHost` is, a surface
+  above the window over the player's area, opaque black from the slot's
+  first placement (a 1x1 shm buffer stretched by its viewport), covering what
+  the app draws there as the heavyweight AWT host does. The video renders
+  into it and gives it back black.
+- mpv: render API, Vulkan, imported device, rendering into the host surface,
+  so only the video ever leaves sRGB: HDR video is
   described to the compositor with `wp_color_management_v1`, decided as
   standalone mpv decides it for its window (`target-colorspace-hint`, its
   mode, and the user's `target-prim`/`target-trc`/`target-peak`, re-decided
@@ -114,6 +119,14 @@ Not its code; these are facts about the platform it established.
   (inode) and layout, or an old frame stays on screen at its old size. And
   the host holds a reference on every buffer it was handed until it releases
   it: releasing one WebKit already freed crashes in wpe_view_buffer_released.
+- Parity means reproducing upstream's platform pieces exactly, not designing
+  alternatives: a see-through hole over video below the window made the
+  window vanish before the video came, where upstream has a black host
+  above. Audited piece by piece (window, host, bridge, page) on 2026-12-25:
+  fullscreen follows the compositor (the window filling a monitor), the hand
+  cursor over clickables (upstream's ClickableHandCursor rules), the page
+  warm-up adopted by the next player, thumb buttons seek, upstream's WebKit
+  settings and no context menu.
 - Fullscreen is requested once the window is on screen (its first frame):
   asked for before GLFW (with libdecor) has mapped it, the window may never
   map, or map without going fullscreen.

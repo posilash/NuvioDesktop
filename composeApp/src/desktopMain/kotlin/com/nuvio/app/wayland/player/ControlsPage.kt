@@ -2,6 +2,7 @@ package com.nuvio.app.wayland.player
 
 import androidx.compose.ui.unit.IntRect
 import com.nuvio.app.wayland.WaylandHost
+import java.lang.foreign.MemorySegment
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -15,15 +16,16 @@ private val log = co.touchlab.kermit.Logger.withTag("WaylandControls")
 
 internal class ControlsPage private constructor(
     url: String,
+    aboveSurface: MemorySegment,
     private val onMessage: (String, Double) -> Unit,
 ) : ControlsPageEvents, AutoCloseable {
-    private val output = ControlsOutput(onRendered = { page?.rendered(it) }, onReleased = { page?.released(it) })
+    private val output = ControlsOutput(aboveSurface, onRendered = { page?.rendered(it) }, onReleased = { page?.released(it) })
     @Volatile private var page: ControlsLibrary.Page? = null
     @Volatile var bounds: IntRect? = null
         private set
     @Volatile private var loaded = false
     private var pendingControls: String? = null
-    private var lastUpdate: String? = null
+    @Volatile private var lastUpdate: String? = null
 
     val isOpen: Boolean get() = page != null
 
@@ -81,6 +83,9 @@ internal class ControlsPage private constructor(
     override fun onBuffersChanged(buffers: Set<Long>) = output.buffersChanged(buffers)
 
     override fun onMessage(type: String, value: Double) {
+        // Any page message re-arms the status, as upstream's bridge does: the
+        // next one is sent even when unchanged.
+        lastUpdate = null
         if (type == "controlsReady") flushControls()
         // The pointer follows the chrome: hidden with it, back with any activity.
         val hide = type == "hideChrome"
@@ -181,7 +186,13 @@ internal class ControlsPage private constructor(
 
     // Last, after every property: the page's callbacks, on WebKit's thread, use them.
     init {
-        page = ControlsLibrary.open(url, this)
+        val opened = ControlsLibrary.open(url, this)
+        page = opened?.page
+        // Adopted from the warm-up: it may have loaded already.
+        if (opened != null) {
+            if (opened.ready) onMessage("controlsReady", 0.0)
+            opened.loaded?.let(::onLoaded)
+        }
     }
 
     companion object {
@@ -191,9 +202,9 @@ internal class ControlsPage private constructor(
         /** Pages on screen, newest last: input goes to the topmost one under the pointer. */
         val pages = CopyOnWriteArrayList<ControlsPage>()
 
-        fun open(url: String, onMessage: (String, Double) -> Unit): ControlsPage? {
+        fun open(url: String, aboveSurface: MemorySegment, onMessage: (String, Double) -> Unit): ControlsPage? {
             if (!ControlsLibrary.available) return null
-            val page = ControlsPage(url, onMessage)
+            val page = ControlsPage(url, aboveSurface, onMessage)
             if (!page.isOpen) {
                 page.close()
                 return null

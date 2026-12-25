@@ -13,7 +13,13 @@ import java.lang.foreign.MemorySegment
  *
  * Its position is window state, applied with the window's next commit.
  */
-internal class Subsurface(private val globals: WaylandGlobals, parent: Long, above: Boolean) : AutoCloseable {
+internal class Subsurface(
+    private val globals: WaylandGlobals,
+    parent: Long,
+    above: Boolean,
+    /** Stacked right above this sibling instead of next to the parent. */
+    aboveSibling: MemorySegment? = null,
+) : AutoCloseable {
     val surface: MemorySegment = WaylandClient.request(globals.compositor, COMPOSITOR_CREATE_SURFACE, WaylandClient.iface("wl_surface"), null)
     private val parentSurface = MemorySegment.ofAddress(parent)
     private val subsurface: MemorySegment = WaylandClient.request(
@@ -32,7 +38,11 @@ internal class Subsurface(private val globals: WaylandGlobals, parent: Long, abo
 
     init {
         WaylandClient.request(subsurface, SUBSURFACE_SET_DESYNC, null)
-        WaylandClient.request(subsurface, if (above) SUBSURFACE_PLACE_ABOVE else SUBSURFACE_PLACE_BELOW, null, parentSurface)
+        when {
+            aboveSibling != null -> WaylandClient.request(subsurface, SUBSURFACE_PLACE_ABOVE, null, aboveSibling)
+            above -> WaylandClient.request(subsurface, SUBSURFACE_PLACE_ABOVE, null, parentSurface)
+            else -> WaylandClient.request(subsurface, SUBSURFACE_PLACE_BELOW, null, parentSurface)
+        }
         val region = WaylandClient.request(globals.compositor, COMPOSITOR_CREATE_REGION, WaylandClient.iface("wl_region"), null)
         WaylandClient.request(surface, SURFACE_SET_INPUT_REGION, null, region)
         WaylandClient.request(region, REGION_DESTROY, null)
@@ -46,6 +56,7 @@ internal class Subsurface(private val globals: WaylandGlobals, parent: Long, abo
      * (logical) units; its buffer is mapped onto that, whatever its pixel size.
      * Returns whether the position changed, which needs a window commit.
      */
+    @Synchronized
     fun place(x: Int, y: Int, width: Int, height: Int): Boolean {
         val moved = x != this.x || y != this.y
         if (moved) {
@@ -63,11 +74,23 @@ internal class Subsurface(private val globals: WaylandGlobals, parent: Long, abo
     }
 
     /** Unmaps it: a commit with no buffer. */
+    @Synchronized
     fun hide() {
         WaylandClient.request(surface, SURFACE_ATTACH, null, MemorySegment.NULL, 0, 0)
         WaylandClient.request(surface, SURFACE_COMMIT, null)
         globals.flush()
     }
+
+    /** Shows [buffer] (a wl_buffer), stretched over the surface by its viewport. */
+    @Synchronized
+    fun show(buffer: MemorySegment) {
+        WaylandClient.request(surface, SURFACE_ATTACH, null, buffer, 0, 0)
+        WaylandClient.request(surface, SURFACE_DAMAGE_BUFFER, null, 0, 0, Int.MAX_VALUE, Int.MAX_VALUE)
+        WaylandClient.request(surface, SURFACE_COMMIT, null)
+        globals.flush()
+    }
+
+    val canStretch: Boolean get() = viewport != MemorySegment.NULL
 
     override fun close() {
         if (viewport != MemorySegment.NULL) {
@@ -92,6 +115,7 @@ internal class Subsurface(private val globals: WaylandGlobals, parent: Long, abo
         const val SUBSURFACE_SET_DESYNC = 5
         const val SURFACE_DESTROY = 0
         const val SURFACE_ATTACH = 1
+        const val SURFACE_DAMAGE_BUFFER = 9
         const val SURFACE_SET_INPUT_REGION = 5
         const val SURFACE_COMMIT = 6
         const val REGION_DESTROY = 0

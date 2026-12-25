@@ -34,7 +34,11 @@ internal object WaylandPlayerBridge {
     @JvmStatic fun initGtkEarly(): Boolean = true
 
     /** The controls page engine starts with the first player. */
-    @JvmStatic fun warmupWebView2(controlsPageUrl: String): Boolean = true
+    // Upstream's Linux bridge warms its controls page through this entry point too.
+    @JvmStatic fun warmupWebView2(controlsPageUrl: String): Boolean {
+        ControlsLibrary.requestWarmUp(controlsPageUrl)
+        return true
+    }
     @JvmStatic fun shutdownWebView2Warmup() = Unit
     @JvmStatic fun setWindowsDisplaySleepInhibited(inhibited: Boolean): Boolean = false
     @JvmStatic fun macosVideoApplications(): Array<String> = emptyArray()

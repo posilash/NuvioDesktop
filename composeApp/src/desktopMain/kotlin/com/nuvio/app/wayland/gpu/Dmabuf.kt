@@ -236,4 +236,28 @@ internal object Libc {
         }
     }
     fun close(fd: Int): Int = closeHandle.invokeExact(fd) as Int
+
+    private val memfdCreateHandle = linker.downcallHandle(
+        linker.defaultLookup().find("memfd_create").orElseThrow(),
+        java.lang.foreign.FunctionDescriptor.of(java.lang.foreign.ValueLayout.JAVA_INT, java.lang.foreign.ValueLayout.ADDRESS, java.lang.foreign.ValueLayout.JAVA_INT),
+    )
+    private val writeHandle = linker.downcallHandle(
+        linker.defaultLookup().find("write").orElseThrow(),
+        java.lang.foreign.FunctionDescriptor.of(java.lang.foreign.ValueLayout.JAVA_LONG, java.lang.foreign.ValueLayout.JAVA_INT, java.lang.foreign.ValueLayout.ADDRESS, java.lang.foreign.ValueLayout.JAVA_LONG),
+    )
+
+    /** An anonymous shared-memory file holding [bytes], or -1. */
+    fun memfd(name: String, bytes: ByteArray): Int = java.lang.foreign.Arena.ofConfined().use { a ->
+        val fd = memfdCreateHandle.invokeExact(a.allocateFrom(name), MFD_CLOEXEC) as Int
+        if (fd < 0) return -1
+        val data = a.allocate(bytes.size.toLong())
+        java.lang.foreign.MemorySegment.copy(bytes, 0, data, java.lang.foreign.ValueLayout.JAVA_BYTE, 0L, bytes.size)
+        if (writeHandle.invokeExact(fd, data, bytes.size.toLong()) as Long != bytes.size.toLong()) {
+            close(fd)
+            return -1
+        }
+        fd
+    }
+
+    private const val MFD_CLOEXEC = 1
 }

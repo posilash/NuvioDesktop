@@ -5,10 +5,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.BlendMode
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.unit.IntRect
@@ -37,7 +34,27 @@ internal class PlayerSlot(val id: Long) {
     fun update(bounds: IntRect?): Unit = synchronized(this) {
         if (bounds == this.bounds) return
         this.bounds = bounds
+        if (host == null && isPlaced) host = PlayerHostSurface()
+        host?.place(bounds)
         listener?.invoke(bounds)
+    }
+
+    // The player's host surface, from the slot's first placement until it and
+    // the video no longer use it.
+    private var host: PlayerHostSurface? = null
+
+    /** The host surface for the player's video (taken until the video releases it). */
+    fun acquireHost(): PlayerHostSurface = synchronized(this) {
+        val surface = host ?: PlayerHostSurface().also { host = it; it.place(bounds) }
+        surface.takeVideo()
+        surface
+    }
+
+    /** The slot left the scene. */
+    fun dispose(): Unit = synchronized(this) {
+        update(null)
+        host?.release()
+        host = null
     }
 
     /** The same bounds again: they are in pixels, and what they mean changed (the window's scale). */
@@ -76,16 +93,20 @@ internal object WaylandPlayerSlots {
 }
 
 /**
- * The player surface's native view in the Wayland mode: reports where the
- * player is, and leaves the scene transparent there so the video subsurface
- * below the window shows through. Fires the host's paint and peer callbacks
- * the AWT canvas would, which is what starts playback.
+ * The player surface's native view in the Wayland mode, in place of the AWT
+ * host: reports where the player is, which places the host surface over it
+ * (black, above the window, as the AWT host is), and fires the host's
+ * displayable, paint and peer callbacks the AWT canvas would, which is what
+ * starts playback.
  */
 @Composable
 internal fun WaylandPlayerSlot(host: NativePlayerHost, modifier: Modifier) {
     val slot = remember(host) { WaylandPlayerSlots.of(host) }
     DisposableEffect(slot) {
-        onDispose { slot.update(null) }
+        onDispose {
+            slot.dispose()
+            host.onDisplayableChanged?.invoke(false)
+        }
     }
     Box(
         modifier = modifier
@@ -102,11 +123,11 @@ internal fun WaylandPlayerSlot(host: NativePlayerHost, modifier: Modifier) {
                 val wasPlaced = slot.isPlaced
                 slot.update(bounds)
                 if (!wasPlaced && slot.isPlaced) {
+                    host.onDisplayableChanged?.invoke(true)
                     host.onFirstPaint?.invoke()
                     host.onFirstFullSizePaint?.invoke()
                     host.onPeerReady?.invoke()
                 }
-            }
-            .drawBehind { drawRect(Color.Transparent, blendMode = BlendMode.Clear) },
+            },
     )
 }

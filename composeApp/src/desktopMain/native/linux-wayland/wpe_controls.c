@@ -367,6 +367,16 @@ static void on_message(WebKitUserContentManager *manager, JSCValue *message, gpo
     g_clear_object(&value);
 }
 
+/* No WebKit menu on right-click: the other platforms' player pages show none. */
+static gboolean on_context_menu(WebKitWebView *web_view, WebKitContextMenu *menu, WebKitHitTestResult *hit, gpointer data)
+{
+    (void)web_view;
+    (void)menu;
+    (void)hit;
+    (void)data;
+    return TRUE;
+}
+
 static void on_web_process_terminated(WebKitWebView *web_view, WebKitWebProcessTerminationReason reason, gpointer data)
 {
     (void)web_view;
@@ -421,8 +431,13 @@ static gboolean do_new(gpointer data)
         webkit_user_script_unref(script);
     }
 
+    /* As upstream's Linux bridge sets up its controls page. */
     WebKitSettings *settings = webkit_settings_new();
-    webkit_settings_set_enable_developer_extras(settings, FALSE);
+    webkit_settings_set_enable_developer_extras(settings, TRUE);
+    webkit_settings_set_enable_write_console_messages_to_stdout(settings, TRUE);
+    webkit_settings_set_javascript_can_access_clipboard(settings, TRUE);
+    webkit_settings_set_allow_file_access_from_file_urls(settings, TRUE);
+    webkit_settings_set_allow_universal_access_from_file_urls(settings, TRUE);
     controls->web_view = g_object_new(WEBKIT_TYPE_WEB_VIEW,
                                       "display", wpe_display,
                                       "web-context", web_context,
@@ -444,6 +459,7 @@ static gboolean do_new(gpointer data)
     g_signal_connect(controls->web_view, "load-changed", G_CALLBACK(on_load_changed), controls);
     g_signal_connect(controls->web_view, "load-failed", G_CALLBACK(on_load_failed), controls);
     g_signal_connect(controls->web_view, "web-process-terminated", G_CALLBACK(on_web_process_terminated), controls);
+    g_signal_connect(controls->web_view, "context-menu", G_CALLBACK(on_context_menu), NULL);
     webkit_web_view_load_uri(controls->web_view, args->url);
     args->result = controls;
     return G_SOURCE_REMOVE;

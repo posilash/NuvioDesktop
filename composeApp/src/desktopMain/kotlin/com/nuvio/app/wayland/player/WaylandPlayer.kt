@@ -391,8 +391,9 @@ internal class WaylandPlayer private constructor(
         mpv.observe(OBSERVE_SUB_CODEC, "current-tracks/sub/codec", Mpv.FORMAT_STRING)
         // What the video's colour depends on: the user's target options (profiles change them) and the video.
         for (name in VideoOutput.COLOR_INPUTS) mpv.observe(OBSERVE_COLOR, name, Mpv.FORMAT_STRING)
-        video = VideoOutput(mpv)
-        controls = ControlsPage.open(options.controlsPageUrl, ::onPageMessage)
+        val host = slot.acquireHost()
+        video = VideoOutput(mpv, host)
+        controls = ControlsPage.open(options.controlsPageUrl, host.surface, ::onPageMessage)
         if (controls == null) log.w { "no player controls: video only" }
         slot.listen { bounds ->
             video.place(bounds)
