@@ -145,6 +145,12 @@ internal class GpuDevice private constructor(
          * Picks a GPU that can present to [surface] and creates the device on it.
          * [requiredFeatures] is libmpv's chain, merged in by structure type.
          */
+        /** How many GPUs the Vulkan driver offers; 0 when none is usable (or the driver lost them). */
+        fun deviceCount(instance: VkInstance): Int = stackPush().use { s ->
+            val count = s.mallocInt(1)
+            if (vkEnumeratePhysicalDevices(instance, count, null) != VK_SUCCESS) 0 else count.get(0)
+        }
+
         fun create(
             instance: VkInstance,
             instanceExtensions: List<String>,

@@ -11,7 +11,15 @@ import com.nuvio.app.features.player.desktop.DesktopHostOs
  * loads a native library, because it picks the player bridge.
  */
 internal object WaylandMode {
-    val enabled: Boolean by lazy { decide() }
+    private val requested: Boolean by lazy { decide() }
+    @Volatile private var unavailable = false
+
+    val enabled: Boolean get() = requested && !unavailable
+
+    /** The native mode could not start (no usable GPU, say): the app runs as it does by default. */
+    fun fallBack() {
+        unavailable = true
+    }
 
     /** libmpv with the Vulkan render API, by path or soname. */
     val libmpv: String by lazy {

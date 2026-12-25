@@ -1,10 +1,12 @@
 package com.nuvio.app.wayland
 
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.PointerIcon
 import co.touchlab.kermit.Logger
 import com.nuvio.app.App
@@ -13,11 +15,9 @@ import com.nuvio.app.MiddleClickAutoscroll
 import com.nuvio.app.core.diagnostics.SentryInitializer
 import com.nuvio.app.core.ui.NuvioTheme
 import com.nuvio.app.core.ui.ProvideDesktopWindowInsets
-import com.nuvio.app.features.player.PlatformPlayerSurface
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.ui.Modifier
 import com.nuvio.app.features.discordrpc.DiscordPresenceManager
 import com.nuvio.app.features.p2p.P2pStreamingEngine
+import com.nuvio.app.features.player.PlatformPlayerSurface
 import com.nuvio.app.features.player.desktop.DesktopWindowGeometry
 import com.nuvio.app.features.player.desktop.DesktopWindowModeStorage
 import com.nuvio.app.features.player.desktop.installDesktopAppFullscreenShortcuts
@@ -29,8 +29,8 @@ import com.nuvio.app.wayland.gpu.GpuDevice
 import com.nuvio.app.wayland.input.AwtFocusBridge
 import com.nuvio.app.wayland.input.KeyMapping
 import com.nuvio.app.wayland.input.Keysyms
-import com.nuvio.app.wayland.player.ControlsPage
 import com.nuvio.app.wayland.mpv.LibMpv
+import com.nuvio.app.wayland.player.ControlsPage
 import com.nuvio.app.wayland.player.WaylandPlayerBridge
 import com.nuvio.app.wayland.render.SceneFrames
 import com.nuvio.app.wayland.render.WindowPresenter
@@ -39,12 +39,13 @@ import com.nuvio.app.wayland.scene.SceneWindow
 import com.nuvio.app.wayland.window.GlfwThread
 import com.nuvio.app.wayland.window.GlfwWindow
 import com.nuvio.app.wayland.window.WindowListener
-import org.lwjgl.glfw.GLFW.*
-import org.lwjgl.system.MemoryUtil.NULL
 import java.awt.Cursor
 import java.awt.EventQueue
 import java.awt.event.KeyEvent
 import kotlin.system.exitProcess
+import org.lwjgl.glfw.GLFW.*
+import org.lwjgl.system.MemoryUtil.NULL
+import org.lwjgl.vulkan.VK10.vkDestroyInstance
 
 /** The app's background, behind everything the scene draws (the same as the AWT window's). */
 private const val BACKGROUND = 0xFF0D0D0D.toInt()
@@ -55,8 +56,27 @@ private val log = Logger.withTag("WaylandApplication")
  * Runs the app in a native Wayland window. Called by main() in place of
  * Compose's application {}, after the same startup; does not return.
  */
-internal fun runWaylandApplication(): Nothing {
-    GlfwWindow.initialize()
+/**
+ * Runs the app natively on Wayland, and exits when it closes. Returns only if
+ * the native mode cannot start, after undoing what it set up and switching
+ * the mode off, so the app starts as it does by default.
+ */
+internal fun runWaylandApplication() {
+    val started = runCatching {
+        GlfwWindow.initialize()
+        val created = GpuDevice.createInstance(0)
+        if (GpuDevice.deviceCount(created.first) == 0) {
+            vkDestroyInstance(created.first, null)
+            error("the Vulkan driver offers no GPU")
+        }
+        vkDestroyInstance(created.first, null)
+    }
+    if (started.isFailure) {
+        log.w { "the native Wayland mode cannot start (${started.exceptionOrNull()?.message}); running through XWayland" }
+        runCatching { GlfwWindow.terminate() }
+        WaylandMode.fallBack()
+        return
+    }
     val libmpv = runCatching { LibMpv.load(WaylandMode.libmpv) }
         .onFailure { log.e(it) { "cannot load libmpv (${WaylandMode.libmpv}); video playback is unavailable" } }
         .getOrNull()
@@ -93,13 +113,6 @@ internal fun runWaylandApplication(): Nothing {
     // JVM waits for the teardown before it halts.
     val tornDown = java.util.concurrent.CountDownLatch(1)
     val signalled = java.util.concurrent.atomic.AtomicBoolean(false)
-    Runtime.getRuntime().addShutdownHook(
-        Thread({
-            signalled.set(true)
-            quit()
-            tornDown.await(SHUTDOWN_WAIT_SECONDS, java.util.concurrent.TimeUnit.SECONDS)
-        }, "nuvio-wayland-shutdown"),
-    )
 
     val sceneWindow = object : SceneWindow {
         // (also the page's cursor, by CSS name)
@@ -302,6 +315,14 @@ internal fun runWaylandApplication(): Nothing {
         requiredFeatures = libmpv?.vulkanRequiredFeatures ?: 0L,
         recommendedFeatures = libmpv?.placeboRecommendedFeatures ?: 0L,
         preferredDevice = System.getProperty("nuvio.vulkan.device") ?: System.getenv("NUVIO_VULKAN_DEVICE"),
+    )
+
+    Runtime.getRuntime().addShutdownHook(
+        Thread({
+            signalled.set(true)
+            quit()
+            tornDown.await(SHUTDOWN_WAIT_SECONDS, java.util.concurrent.TimeUnit.SECONDS)
+        }, "nuvio-wayland-shutdown"),
     )
 
     val frames = object : SceneFrames {

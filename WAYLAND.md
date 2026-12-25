@@ -190,12 +190,16 @@ been checked by eye or by hand yet.
       page, fractional scales, window state across restarts)
 - [ ] Text input methods (IME): typing works through key events; composed
       input (CJK) is not wired to Compose's input method session yet
-- [ ] Close to tray: the window always quits on close
-- [ ] Packaging: the libraries ship inside the desktop jar; installers and the
-      AUR package are untouched
+- [x] Fallback: when the mode cannot start (no Vulkan GPU, GLFW without
+      Wayland), it says why and the app runs through XWayland as by default
+- [x] Packaging: both libraries and LWJGL's natives ship in the desktop jar and
+      so in every package format (checked in the built app image); the user
+      enables the mode with `NUVIO_DISPLAY=wayland` and, without a libmpv that
+      has #18952 on the system, points `NUVIO_LIBMPV` at one
 
-Matching upstream's Linux build as it is: no picture-in-picture (upstream has
-none on Linux), and file dialogs and the tray go through AWT (XWayland).
+Matching upstream's Linux build as it is: no picture-in-picture and no close
+to tray (upstream offers both only on other systems), and file dialogs go
+through AWT (XWayland).
 
 ## To check by hand
 
