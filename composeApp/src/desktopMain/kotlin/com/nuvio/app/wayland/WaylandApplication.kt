@@ -29,6 +29,7 @@ import com.nuvio.app.wayland.gpu.GpuDevice
 import com.nuvio.app.wayland.input.AwtFocusBridge
 import com.nuvio.app.wayland.input.KeyMapping
 import com.nuvio.app.wayland.input.Keysyms
+import com.nuvio.app.wayland.input.TextInputMethod
 import com.nuvio.app.wayland.mpv.LibMpv
 import com.nuvio.app.wayland.player.ControlsPage
 import com.nuvio.app.wayland.player.WaylandPlayerBridge
@@ -283,12 +284,18 @@ internal fun runWaylandApplication() {
             // WebKit makes its own text from the key events.
             if (ControlsPage.keyboardTarget != null) return
             val modifiers = KeyMapping.awtModifiers(mods and (GLFW_MOD_SHIFT or GLFW_MOD_ALT))
-            for (c in Character.toChars(codePoint)) {
-                val event = KeyEvent(
-                    AwtFocusBridge.eventSource, KeyEvent.KEY_TYPED, System.currentTimeMillis(),
-                    modifiers, KeyEvent.VK_UNDEFINED, c, KeyEvent.KEY_LOCATION_UNKNOWN,
-                )
-                EventQueue.invokeLater { scene.key(event) }
+            val time = System.currentTimeMillis()
+            EventQueue.invokeLater {
+                // Text from an input method may be its to place in the field.
+                if (scene.textInputMethod?.commit(codePoint) == true) return@invokeLater
+                for (c in Character.toChars(codePoint)) {
+                    scene.key(
+                        KeyEvent(
+                            AwtFocusBridge.eventSource, KeyEvent.KEY_TYPED, time,
+                            modifiers, KeyEvent.VK_UNDEFINED, c, KeyEvent.KEY_LOCATION_UNKNOWN,
+                        ),
+                    )
+                }
             }
         }
 
@@ -345,6 +352,7 @@ internal fun runWaylandApplication() {
     EventQueue.invokeAndWait {
         AwtFocusBridge.install()
         scene = SceneHost(gpu, presenter.format, sceneWindow, fbWidth, fbHeight, scale, BACKGROUND, presenter::requestPresent)
+        scene.textInputMethod = TextInputMethod(window.handle) { WaylandHost.scale }
         registerDesktopAppFullscreenToggle(
             handler = { _ ->
                 val target = !fullscreen.value

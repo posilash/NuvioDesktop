@@ -120,6 +120,9 @@ Not its code; these are facts about the platform it established.
 - Subsurface positions and sizes are logical, player areas are in pixels: a
   scale change places every player again, even when its pixels stay the same
   (fullscreen), or the video and controls keep the old logical size.
+- LWJGL's GLFW (3.5) speaks text-input-v3 itself (GLFW_IME, the preedit
+  callback, finished text as characters): no protocol code of our own, and
+  no second text-input object competing for the seat.
 - One thread waiting on its own Wayland queue must return as soon as queued
   events are dispatched; polling after that sleeps through the wait with
   the event in hand (it held every UI frame up to 250 ms).
@@ -195,8 +198,9 @@ been checked by eye or by hand yet.
 - [x] Scrolling in the page (by hand); fractional scales 1.25 and 1.6,
       including switching while playing in fullscreen; starting in fullscreen
       (traced: placements and sizes as expected)
-- [ ] Text input methods (IME): typing works through key events; composed
-      input (CJK) is not wired to Compose's input method session yet
+- [x] Text input methods (IME): a focused text field's input session turns
+      GLFW's IME on (text-input-v3); composition shows in the field, the
+      candidate window sits at the caret (fcitx5 with Mozc, by hand)
 - [x] Fallback: when the mode cannot start (no Vulkan GPU, GLFW without
       Wayland), it says why and the app runs through XWayland as by default
 - [x] Packaging: both libraries and LWJGL's natives ship in the desktop jar and

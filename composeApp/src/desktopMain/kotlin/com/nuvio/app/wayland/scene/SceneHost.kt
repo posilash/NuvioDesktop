@@ -19,6 +19,7 @@ import androidx.compose.ui.input.pointer.PointerKeyboardModifiers
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.platform.FrameRecomposer
 import androidx.compose.ui.platform.PlatformContext
+import androidx.compose.ui.platform.PlatformTextInputMethodRequest
 import androidx.compose.ui.platform.TaskDispatchers
 import androidx.compose.ui.platform.WindowInfo
 import androidx.compose.ui.platform.registerSkikoComposeImplementation
@@ -38,9 +39,11 @@ import co.touchlab.kermit.Logger
 import com.nuvio.app.wayland.gpu.GpuDevice
 import com.nuvio.app.wayland.gpu.GpuImage
 import com.nuvio.app.wayland.input.AwtFocusBridge
+import com.nuvio.app.wayland.input.TextInputMethod
 import com.nuvio.app.wayland.render.SceneFrames
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.swing.Swing
 import org.jetbrains.skia.BackendRenderTarget
 import org.jetbrains.skia.ColorSpace
@@ -125,6 +128,9 @@ internal class SceneHost(
     private val scene: ComposeScene
     private var size = IntSize(width, height)
 
+    /** Input methods for the scene's text fields, set once the window exists. */
+    var textInputMethod: TextInputMethod? = null
+
     private var wantFrame = true
     private var awaitingPresent = false
     private var closed = false
@@ -173,6 +179,10 @@ internal class SceneHost(
         override val fontFamilyResolver: FontFamily.Resolver get() = this@SceneHost.fontFamilyResolver
         override fun setPointerIcon(pointerIcon: PointerIcon) = window.setPointerIcon(pointerIcon)
         override fun requestFocus(): Boolean = true
+
+        // A focused text field's input method session (IME).
+        override suspend fun startInputMethod(request: PlatformTextInputMethodRequest): Nothing =
+            textInputMethod?.session(request) ?: awaitCancellation()
     }
 
     private var renderPosted = false
@@ -227,6 +237,7 @@ internal class SceneHost(
         scene.draw(canvas.asComposeCanvas())
         context.flush(target.surface)
         gpu.onHostQueue { context.submit(false) }
+        textInputMethod?.sync()
         lock.withLock {
             val previous = front
             front = target
