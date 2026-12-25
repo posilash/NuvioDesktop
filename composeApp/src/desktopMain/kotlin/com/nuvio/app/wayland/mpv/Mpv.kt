@@ -243,6 +243,13 @@ internal class Mpv(private val lib: LibMpv) : AutoCloseable {
             putQueue(import, 72, gpu.graphics.index, 1)
             gpu.compute?.let { putQueue(import, 84, it.index, it.count) }
             gpu.transfer?.let { putQueue(import, 96, it.index, it.count) }
+            // The decode family, for the "vulkan" hwdec.
+            gpu.decode?.let {
+                val extra = a.allocate(QUEUE_SIZE)
+                putQueue(extra, 0, it.index, it.count)
+                import.set(ADDRESS, 112, extra)
+                import.set(JAVA_INT, 120, 1)
+            }
             import.set(ADDRESS, 128, lockFn)
             import.set(ADDRESS, 136, unlockFn)
 
@@ -313,6 +320,7 @@ internal class Mpv(private val lib: LibMpv) : AutoCloseable {
         const val LOG_ERROR = 20
 
         private const val IMPORT_SIZE = 152L
+        private const val QUEUE_SIZE = 12L
         const val FBO_SIZE = 64L
         private const val PARAM_INVALID = 0
         private const val PARAM_API_TYPE = 1

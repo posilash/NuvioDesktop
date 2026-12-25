@@ -6,6 +6,8 @@ import org.lwjgl.system.MemoryStack
 import org.lwjgl.system.MemoryStack.stackPush
 import org.lwjgl.system.MemoryUtil
 import org.lwjgl.vulkan.KHRSurface
+import org.lwjgl.vulkan.KHRVideoDecodeQueue.VK_QUEUE_VIDEO_DECODE_BIT_KHR
+import org.lwjgl.vulkan.KHRVideoMaintenance1.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_MAINTENANCE_1_FEATURES_KHR
 import org.lwjgl.vulkan.VK10.*
 import org.lwjgl.vulkan.VK11
 import org.lwjgl.vulkan.VK12
@@ -52,6 +54,8 @@ internal class GpuDevice private constructor(
     /** mpv's asynchronous compute and transfer families, when the GPU has dedicated ones. */
     val compute: QueueFamily?,
     val transfer: QueueFamily?,
+    /** Every queue of a video decode family, for mpv's decoders ("vulkan" hwdec); null without one. */
+    val decode: QueueFamily?,
     /** The queue the host submits on: its own where the family has two. */
     val hostQueue: VkQueue,
     val hostQueueIndex: Int,
@@ -66,7 +70,7 @@ internal class GpuDevice private constructor(
     fun hasExtension(name: String) = name in deviceExtensions
 
     private val locks: Map<Int, Array<ReentrantLock>> =
-        listOfNotNull(graphics, compute, transfer).distinctBy { it.index }
+        listOfNotNull(graphics, compute, transfer, decode).distinctBy { it.index }
             .associate { family -> family.index to Array(family.count) { ReentrantLock() } }
 
     /**
@@ -116,6 +120,34 @@ internal class GpuDevice private constructor(
             "VK_EXT_queue_family_foreign",
         )
 
+        /** What video decoding on the device needs at least. */
+        private val VIDEO_DECODE_BASE = listOf("VK_KHR_video_queue", "VK_KHR_video_decode_queue")
+
+        /** Video decode extensions used when present, as mpv enables on its own devices. */
+        private val VIDEO_DECODE_EXTENSIONS = VIDEO_DECODE_BASE + listOf(
+            "VK_KHR_video_decode_h264",
+            "VK_KHR_video_decode_h265",
+            "VK_KHR_video_decode_av1",
+            "VK_KHR_video_decode_vp9",
+            "VK_KHR_video_maintenance1",
+            "VK_KHR_video_maintenance2",
+        )
+
+        /**
+         * The feature structures of those extensions, enabled as far as the GPU
+         * supports them. libplacebo leaves an imported device's extension
+         * unused when its features are off.
+         */
+        private val VIDEO_FEATURES = mapOf(
+            "VK_KHR_video_maintenance1" to FeatureStruct(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_MAINTENANCE_1_FEATURES_KHR, VIDEO_FEATURE_SIZE),
+            // Newer than LWJGL's bindings.
+            "VK_KHR_video_maintenance2" to FeatureStruct(1000586000, VIDEO_FEATURE_SIZE),
+            "VK_KHR_video_decode_vp9" to FeatureStruct(1000514000, VIDEO_FEATURE_SIZE),
+        )
+
+        /** sType, pNext and one VkBool32, padded. */
+        private const val VIDEO_FEATURE_SIZE = 24
+
         /**
          * Creates the instance. GLFW must already be initialized, since the
          * window's surface extensions come from it.
@@ -141,16 +173,16 @@ internal class GpuDevice private constructor(
             VkInstance(handle.get(0), info) to names.distinct()
         }
 
-        /**
-         * Picks a GPU that can present to [surface] and creates the device on it.
-         * [requiredFeatures] is libmpv's chain, merged in by structure type.
-         */
         /** How many GPUs the Vulkan driver offers; 0 when none is usable (or the driver lost them). */
         fun deviceCount(instance: VkInstance): Int = stackPush().use { s ->
             val count = s.mallocInt(1)
             if (vkEnumeratePhysicalDevices(instance, count, null) != VK_SUCCESS) 0 else count.get(0)
         }
 
+        /**
+         * Picks a GPU that can present to [surface] and creates the device on it.
+         * [requiredFeatures] is libmpv's chain, merged in by structure type.
+         */
         fun create(
             instance: VkInstance,
             instanceExtensions: List<String>,
@@ -171,23 +203,33 @@ internal class GpuDevice private constructor(
                     it.flags and (VK_QUEUE_GRAPHICS_BIT or VK_QUEUE_COMPUTE_BIT) == 0
             }.takeIf { it >= 0 }?.let { QueueFamily(it, 1) }
             val graphics = QueueFamily(choice.graphicsFamily, minOf(2, families[choice.graphicsFamily].count))
+            val available = deviceExtensionNames(s, physical)
 
-            val queueInfos = VkDeviceQueueCreateInfo.calloc(
-                listOfNotNull(graphics, computeFamily, transferFamily).size, s,
-            )
-            listOfNotNull(graphics, computeFamily, transferFamily).forEachIndexed { i, family ->
+            // Video decoding on the device, as mpv sets up its own: every queue
+            // of a decode family, and the video extensions the GPU has.
+            val used = listOfNotNull(graphics, computeFamily, transferFamily)
+            val decodeIndex = families.indexOfFirst { it.flags and VK_QUEUE_VIDEO_DECODE_BIT_KHR != 0 }
+            val decodeFamily = decodeIndex.takeIf {
+                it >= 0 && VIDEO_DECODE_BASE.all(available::contains)
+            }?.let { index -> used.firstOrNull { it.index == index } ?: QueueFamily(index, families[index].count) }
+
+            val created = (used + listOfNotNull(decodeFamily)).distinctBy { it.index }
+            val queueInfos = VkDeviceQueueCreateInfo.calloc(created.size, s)
+            created.forEachIndexed { i, family ->
                 queueInfos.get(i)
                     .sType(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO)
                     .queueFamilyIndex(family.index)
                     .pQueuePriorities(s.floats(*FloatArray(family.count) { 1f }))
             }
 
-            val available = deviceExtensionNames(s, physical)
             val extensions = listOf("VK_KHR_swapchain") +
-                OPTIONAL_DEVICE_EXTENSIONS.filter { it in available }
-            val features = FeatureChain(physical, choice.apiVersion)
+                OPTIONAL_DEVICE_EXTENSIONS.filter { it in available } +
+                (if (decodeFamily != null) VIDEO_DECODE_EXTENSIONS.filter { it in available } else emptyList())
+            val videoFeatures = VIDEO_FEATURES.filterKeys { it in extensions }.values.toList()
+            val features = FeatureChain(physical, choice.apiVersion, videoFeatures)
             features.enable(VkPhysicalDeviceVulkan12Features.TIMELINESEMAPHORE) // render-done signals
             features.merge(recommendedFeatures, required = false)
+            videoFeatures.forEach { features.enableSupported(it.sType) }
             val missing = features.merge(requiredFeatures, required = true)
             if (missing.isNotEmpty()) {
                 log.e { "GPU lacks features libmpv requires: $missing; video playback will fail" }
@@ -207,7 +249,8 @@ internal class GpuDevice private constructor(
             log.i {
                 "device ${choice.name} (Vulkan ${VK_API_VERSION_MAJOR(choice.apiVersion)}." +
                     "${VK_API_VERSION_MINOR(choice.apiVersion)}), graphics family ${graphics.index} x${graphics.count}, " +
-                    "compute ${computeFamily?.index}, transfer ${transferFamily?.index}, extensions $extensions"
+                    "compute ${computeFamily?.index}, transfer ${transferFamily?.index}, decode ${decodeFamily?.let { "${it.index} x${it.count}" }}, " +
+                    "extensions $extensions"
             }
             GpuDevice(
                 instance = instance,
@@ -220,6 +263,7 @@ internal class GpuDevice private constructor(
                 graphics = graphics,
                 compute = computeFamily,
                 transfer = transferFamily,
+                decode = decodeFamily,
                 hostQueue = VkQueue(queue.get(0), device),
                 hostQueueIndex = hostIndex,
                 enabledFeatures = features.head,
@@ -306,21 +350,24 @@ internal class GpuDevice private constructor(
     }
 }
 
-/**
- * The feature chain the device is created with: FEATURES_2 and the core
- * 1.1/1.2/1.3 structures, starting from nothing enabled. Other code adds what
- * it needs by field offset, and libmpv's chain is merged in by structure type.
- */
-private class FeatureChain(physical: VkPhysicalDevice, apiVersion: Int) {
-    private class Struct(val sType: Int, val size: Int)
+/** A features structure the chain carries: its sType and size. */
+private class FeatureStruct(val sType: Int, val size: Int)
 
+/**
+ * The feature chain the device is created with: FEATURES_2, the core
+ * 1.1/1.2/1.3 structures and those of enabled extensions ([extensions]),
+ * starting from nothing enabled. Other code adds what it needs by field
+ * offset, and libmpv's chain is merged in by structure type.
+ */
+private class FeatureChain(physical: VkPhysicalDevice, apiVersion: Int, extensions: List<FeatureStruct>) {
     private val structs = buildList {
-        add(Struct(VK11.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, VkPhysicalDeviceFeatures2.SIZEOF))
-        add(Struct(VK12.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, VkPhysicalDeviceVulkan11Features.SIZEOF))
-        add(Struct(VK12.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, VkPhysicalDeviceVulkan12Features.SIZEOF))
+        add(FeatureStruct(VK11.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, VkPhysicalDeviceFeatures2.SIZEOF))
+        add(FeatureStruct(VK12.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, VkPhysicalDeviceVulkan11Features.SIZEOF))
+        add(FeatureStruct(VK12.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, VkPhysicalDeviceVulkan12Features.SIZEOF))
         if (apiVersion >= VK13.VK_API_VERSION_1_3) {
-            add(Struct(VK13.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, VkPhysicalDeviceVulkan13Features.SIZEOF))
+            add(FeatureStruct(VK13.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, VkPhysicalDeviceVulkan13Features.SIZEOF))
         }
+        addAll(extensions)
     }
 
     /** Enabled features, then what the GPU supports, as two parallel chains. */
@@ -345,6 +392,16 @@ private class FeatureChain(physical: VkPhysicalDevice, apiVersion: Int) {
     fun enable(vulkan12Offset: Int) {
         val i = structs.indexOfFirst { it.sType == VK12.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES }
         MemoryUtil.memPutInt(enabled[i] + vulkan12Offset, VK_TRUE)
+    }
+
+    /** Enables every field of the [sType] structure that the GPU supports. */
+    fun enableSupported(sType: Int) {
+        val i = structs.indexOfFirst { it.sType == sType }
+        var offset = FIRST_FIELD_OFFSET
+        while (offset + 4 <= structs[i].size) {
+            if (MemoryUtil.memGetInt(supported[i] + offset) == VK_TRUE) MemoryUtil.memPutInt(enabled[i] + offset, VK_TRUE)
+            offset += 4
+        }
     }
 
     /**

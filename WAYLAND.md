@@ -34,10 +34,20 @@ Status and progress are tracked at the end of this file.
 The window exists for the whole run; upstream creates an mpv instance per
 playback and disposes it after. So the host creates the device at startup
 and every mpv imports it (`MPV_RENDER_PARAM_VULKAN_IMPORT_PARAMS`). The
-device is created with `mpv_vulkan_required_features()`, the video decode
-extensions and queues when the GPU has them (for `hwdec=vulkan`), and the
-dmabuf extensions for the controls page. Freeing a render context then never
-touches the device, so playback starts and stops cleanly.
+device is created with `mpv_vulkan_required_features()`, the dmabuf
+extensions for the controls page, and, when the GPU has a video decode
+family, every queue of it (mpv's extra queues), the video decode extensions
+and their features, as mpv sets up its own devices. Freeing a render context
+then never touches the device, so playback starts and stops cleanly.
+
+Measured against mpv creating its own device per playback (`INIT_PARAMS`,
+4K HEVC, RTX 3070): rendering costs the same, but the own device adds about
+0.7 s before each first frame, 0.25 s to each teardown and 50 MiB.
+
+`hwdec=vulkan` on an imported device also needs libplacebo after 7.387:
+before haasn/libplacebo@81629ff0 it reports no extensions for an imported
+device, so FFmpeg turns the decoder down and mpv decodes in software.
+`hwdec=auto` picks nvdec or vaapi, which work either way.
 
 Queues: the host submits on its own queue where the graphics family has
 two; mpv gets the first. Every queue operation of anyone goes through the
